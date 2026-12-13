@@ -4,6 +4,28 @@ Toutes les évolutions sont **additives** : aucune clé de réponse existante n'
 retirée (vérifié par `tests/test_non_regression.py`, schémas figés le 17/10/2026), sauf
 l'exception signalée au 17/10/2026 (matin) pour `garmin_get_training_status`.
 
+## 2026-12-13 — Crédits MyWhoosh : erreur explicite et nettoyage du dimanche
+
+### Corrigé
+- `mywhoosh_push_workout` échouait avec « You don't have enough credit! » : chaque séance
+  perso occupe un slot du Workout Builder et le compte n'en avait plus. L'outil lit désormais
+  les slots libres avant l'envoi et renvoie `error_type` `no_credit` avec la cause, les
+  séances existantes (`seances_existantes`) et les solutions ; `credits_restants` en sortie.
+
+### Ajouté
+- `mywhoosh_push_workout(liberer_credit=true)` : supprime d'abord la plus ancienne séance
+  créée par le coach (jamais une séance manuelle ni utilisée par un plan).
+- `mywhoosh_cleanup_workouts` : supprime les séances déjà réalisées créées par le coach.
+  « Réalisée » = une sortie MyWhoosh porte son nom (`CompletedCount` reste à 0 en réalité).
+- Suppressions vérifiées : MyWhoosh supprime de façon asynchrone et perd des DELETE trop
+  rapprochés (2 sur 5 appliqués) ; le client attend la disparition de chaque séance.
+
+### Vérifié sur le compte réel (13/12/2026)
+- 10 slots gratuits, tous occupés. 5 séances réalisées supprimées : 5 slots libres.
+- Séance de test de 10 min créée par le nouveau code, relue, puis supprimée.
+- `scripts/mywhoosh_cleanup.py` + minuteur systemd `mywhoosh-cleanup.timer` (dimanche 21h).
+- `MyWhooshClient` : `get_credits`, `workout_used_by_plans`, `delete_custom_workout`.
+
 ## 2026-11-19 — Analyse vélo en puissance (home trainer, MyWhoosh)
 
 ### Ajouté (additif : aucun champ existant renommé ni retiré)

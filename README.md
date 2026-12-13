@@ -252,7 +252,7 @@ permanent change, sa clé est versionnée (ex. `activity_weather_v2`).
 
 ## Tools MCP exposés
 
-33 tools au total. La description détaillée de chaque tool (entrées, sorties, unités, états
+34 tools au total. La description détaillée de chaque tool (entrées, sorties, unités, états
 d'erreur) est sa docstring dans `src/tools/garmin_tools.py` / `src/tools/mywhoosh_tools.py` /
 `src/tools/operational_tools.py` :
 c'est elle que le client MCP reçoit comme description du tool.
@@ -334,7 +334,8 @@ Garmin le compte dans la charge et le statut d'entraînement.
 | `mywhoosh_merge_hr` | **Séance enregistrée en double** (« Vélo d'intérieur » sur la montre + MyWhoosh) : injecte la FC de l'activité montre `garmin_activity_id` dans le FIT MyWhoosh qui la chevauche (FC par seconde à ± 5 s, FC moy/max des tours et de la session ; les 0 bpm écrits par MyWhoosh sans capteur deviennent « pas de valeur »), puis importe une seule activité avec puissance **et** FC. Le ressenti de l'activité montre (sensations, effort perçu) est lu avant toute suppression (`ressenti_original`) et recopié sur l'activité fusionnée si Garmin le garde (`copie_ressenti`). `delete_original=true` supprime ensuite **définitivement** l'activité montre — sinon la séance compte deux fois dans la charge ; à ne passer qu'après accord explicite |
 
 | `mywhoosh_get_ftp` | FTP vélo **recalculée** depuis le dernier Ramp Test MyWhoosh (parmi les `scan` dernières sorties) : 75 % de la meilleure minute de puissance du FIT ; `activity_id` Garmin du test, `puissance_moyenne_test_w`, `duree_test_s`. Estimation à quelques watts près de la valeur de l'app (208 W calculés pour 206 W affichés le 18/11/2026) ; ne voit pas une FTP modifiée à la main dans l'app. `no_data` sans Ramp Test récent |
-| `mywhoosh_push_workout` | Crée une séance vélo dans le dossier **« MyWorkout »** de l'app MyWhoosh (même appel que le bouton d'export du Workout Builder, `coaching.mywhoosh.com`, même jeton que l'app). Blocs `warmup`/`cooldown`/`ramp` (`start_pct`→`end_pct`), `steady` (`power_pct`), `intervals` (`repeat`, `on_s`/`on_pct`, `off_s`/`off_pct`), `free` ; `cadence`, `off_cadence`, `message`/`messages` optionnels. Intensités en **% de FTP** (la séance suit la FTP réglée dans MyWhoosh), IF et TSS estimés. `dry_run=True` par défaut ; une séance du même nom déjà présente n'est pas recréée (`already_present`) |
+| `mywhoosh_push_workout` | Crée une séance vélo dans le dossier **« MyWorkout »** de l'app MyWhoosh (même appel que le bouton d'export du Workout Builder, `coaching.mywhoosh.com`, même jeton que l'app). Blocs `warmup`/`cooldown`/`ramp` (`start_pct`→`end_pct`), `steady` (`power_pct`), `intervals` (`repeat`, `on_s`/`on_pct`, `off_s`/`off_pct`), `free` ; `cadence`, `off_cadence`, `message`/`messages` optionnels. Intensités en **% de FTP** (la séance suit la FTP réglée dans MyWhoosh), IF et TSS estimés. `dry_run=True` par défaut ; une séance du même nom déjà présente n'est pas recréée (`already_present`). Chaque séance occupe un **slot** (crédit du Workout Builder) : sans slot libre, `error_type` `no_credit` avec la cause, les séances existantes et les solutions ; `liberer_credit=true` supprime d'abord la plus ancienne séance créée par le coach ; `credits_restants` |
+| `mywhoosh_cleanup_workouts` | Supprime les séances **déjà réalisées** (une sortie MyWhoosh porte leur nom — titre « MyWhoosh - <nom> », accents supprimés par MyWhoosh ; `CompletedCount` reste à 0) créées par le coach et non utilisées par un plan, pour rendre leurs slots ; jamais une séance créée à la main ni pas encore faite. `dry_run=True` par défaut. Lancé automatiquement chaque dimanche à 21h sur la VM |
 
 Usage recommandé : lancer « Vélo d'intérieur » sur la montre en même temps que MyWhoosh, puis
 `mywhoosh_merge_hr`. Sans la montre, `mywhoosh_sync` (pas de FC : Garmin ne calcule alors ni
@@ -546,6 +547,16 @@ conditions d'utilisation de MyWhoosh n'autorisent probablement pas cet usage. Po
   reCAPTCHA : pas de lecture automatique. `mywhoosh_get_ftp` la recalcule depuis le dernier
   Ramp Test à la place. Côté Garmin, ni garminconnect 0.3.2 ni 0.3.9
   n'exposent d'écriture de FTP : elle se saisit dans Garmin Connect.
+- **Crédits du Workout Builder** : chaque séance perso occupe un « credit slot » (`CurrentCredits`
+  de `coaching.mywhoosh.com/api/v2/client/my-credits`) ; supprimer une séance
+  (`DELETE …/client/custom-workout-upload/{sport}/{id}`) rend son slot. La suppression est
+  asynchrone (« Custom workout is being deleted. ») et des DELETE rapprochés sont perdus : le
+  client attend que la séance ait disparu de la liste avant de passer à la suivante. Sans slot libre,
+  MyWhoosh répond « You don't have enough credit! » (constaté le 12/12/2026). Des slots
+  supplémentaires s'achètent via l'abonnement du Workout Builder.
+- **Une session à la fois** : le 12/12/2026, une connexion depuis un autre appareil a été
+  refusée (« You are already logged in from another device ») pendant que la VM avait la
+  sienne. Le script du dimanche utilise donc le même identifiant d'appareil que le serveur.
 - **Séances (`mywhoosh_push_workout`)** : format JSON et appel relevés dans le code du Workout
   Builder (`workout.mywhoosh.com`, export JSON et bouton d'enregistrement) le 18/11/2026 ;
   puissance en fraction de FTP (0.75 = 75 %), répétitions aplaties en étapes partageant un
@@ -584,6 +595,7 @@ rester réutilisables si l'hébergement change.
 | Service systemd | `coach-mcp.service` (`sudo systemctl {start,stop,restart,status} coach-mcp`) |
 | `.env` réel | `/home/ubuntu/Mon-Coach-IA/.env` |
 | Domaine public | `coach-ia.duckdns.org`, HTTPS géré par Caddy |
+| Nettoyage MyWhoosh du dimanche | `mywhoosh-cleanup.timer` + `.service` (templates dans `deploy/`, copies adaptées dans `/etc/systemd/system/`) : `scripts/mywhoosh_cleanup.py` chaque dimanche à 21h (Paris), `Persistent=true`. Logs : `journalctl -u mywhoosh-cleanup` |
 | Appareil MyWhoosh | `/home/ubuntu/Mon-Coach-IA/data/mywhoosh_device_id` (validé le 18/11/2026) |
 
 `deploy/coach-mcp.service` local reflète ces chemins réels une fois adapté sur la VM — le fichier

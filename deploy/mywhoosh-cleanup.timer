@@ -1,0 +1,10 @@
+[Unit]
+Description=Chaque dimanche à 21h (Paris) : nettoyage des séances MyWhoosh réalisées
+
+[Timer]
+OnCalendar=Sun *-*-* 21:00:00 Europe/Paris
+# Rattrape le nettoyage au démarrage si la VM était éteinte le dimanche soir.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

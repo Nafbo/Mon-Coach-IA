@@ -1,0 +1,13 @@
+[Unit]
+Description=Nettoyage hebdomadaire des séances MyWhoosh réalisées (slots du Workout Builder)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Template : adapter utilisateur et chemins comme pour coach-mcp.service (sur la VM actuelle :
+# User=ubuntu, /home/ubuntu/Mon-Coach-IA, venv/ et non .venv/).
+User=coach-mcp
+WorkingDirectory=/opt/mcp-garmin-coach
+Environment=TZ=Europe/Paris
+ExecStart=/opt/mcp-garmin-coach/.venv/bin/python scripts/mywhoosh_cleanup.py

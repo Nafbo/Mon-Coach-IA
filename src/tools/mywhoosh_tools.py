@@ -31,8 +31,37 @@ _OVERLAP_MARGIN = timedelta(minutes=5)
 _MAX_COUNT = 10
 # Sorties MyWhoosh téléchargées au plus pour trouver celle qui chevauche l'activité montre.
 _MERGE_SCAN = 5
+# Sorties MyWhoosh lues pour savoir quelles séances perso ont été roulées (≈ 2 mois).
+_RIDDEN_SCAN = 50
 # Ramp Test : FTP = 75 % de la meilleure minute (protocole standard, repris par MyWhoosh).
 _RAMP_TEST = "ramp test"
+# Auteur écrit dans les séances créées par mywhoosh_push_workout (src/mywhoosh_workout.py) :
+# seules celles-ci peuvent être supprimées automatiquement pour libérer un slot.
+COACH_AUTHOR = "Mon Coach'IA"
+
+
+_RIDE_PREFIX = "mywhoosh - "
+
+
+def _name_key(name: str | None) -> str:
+    """Clé de comparaison entre le nom d'une séance et le titre de la sortie roulée : MyWhoosh
+    titre la sortie « MyWhoosh - <nom> » en SUPPRIMANT les caractères non ASCII
+    (« 02/12 - Vélo HT Z2 60min » → « MyWhoosh - 02/12 - Vlo HT Z2 60min », constaté le
+    13/12/2026). On retire donc les non-ASCII des deux côtés, la casse et les espaces."""
+    text = "".join(ch for ch in (name or "") if ord(ch) < 128).lower()
+    if text.startswith(_RIDE_PREFIX):
+        text = text[len(_RIDE_PREFIX):]
+    return " ".join(text.split())
+
+
+def _completed(workout: dict[str, Any], ridden: set[str]) -> bool:
+    """Séance déjà roulée : une sortie MyWhoosh porte son nom. `CompletedCount` est aussi
+    accepté, mais il reste à 0 même après réalisation (constaté le 13/12/2026)."""
+    count = workout.get("CompletedCount")
+    if isinstance(count, (int, float)) and count > 0:
+        return True
+    key = _name_key(workout.get("Name"))
+    return bool(key) and key in ridden
 _RAMP_FTP_RATIO = 0.75
 # Garmin met quelques secondes à traiter un import avant de le lister.
 _ID_LOOKUP_ATTEMPTS = 4
@@ -301,6 +330,7 @@ def build_mywhoosh_tools(
         description: str | None = None,
         ftp_w: int | None = None,
         dry_run: bool = True,
+        liberer_credit: bool = False,
     ) -> dict[str, Any]:
         """Crée une séance vélo home trainer dans le dossier « MyWorkout » de MyWhoosh
         (même appel que le bouton d'export du Workout Builder). Intensités en % de FTP : la
@@ -313,8 +343,19 @@ def build_mywhoosh_tools(
         [{"at_s", "text"}]. `ftp_w` (facultatif) sert seulement à estimer les kcal.
         `dry_run=true` par défaut : renvoie le déroulé construit sans rien envoyer ; passer
         `dry_run=false` pour créer réellement la séance. Une séance du même nom déjà dans
-        « MyWorkout » n'est pas recréée (`already_present`). Sortie : `status` "dry_run" |
-        "created" | "already_present" | "error", `seance` (déroulé, IF et TSS estimés)."""
+        « MyWorkout » n'est pas recréée (`already_present`).
+
+        **Crédits** : chaque séance perso occupe un « credit slot » du compte MyWhoosh
+        (Workout Builder) ; sans slot libre, MyWhoosh refuse (« You don't have enough
+        credit! ») et l'outil renvoie `error_type` "no_credit" avec la cause, les séances qui
+        occupent les slots (`seances_existantes`, la plus ancienne d'abord) et les solutions.
+        Supprimer une séance rend son slot. `liberer_credit=true` : s'il n'y a plus de slot,
+        supprime d'abord la plus ancienne séance créée par ce serveur (auteur « Mon Coach'IA »,
+        jamais une séance créée à la main ni une séance utilisée par un plan d'entraînement),
+        puis crée la nouvelle (`seance_supprimee`). À ne passer qu'avec l'accord de
+        l'utilisateur. Sortie : `status` "dry_run" | "created" | "already_present" | "error",
+        `seance` (déroulé, IF et TSS estimés), `credits_restants` (slots libres après l'appel,
+        null si illisible)."""
         try:
             workout = build_workout(name, blocks, description=description, ftp_w=ftp_w)
         except WorkoutError as exc:
@@ -327,14 +368,152 @@ def build_mywhoosh_tools(
                 "MyWhoosh non configuré : renseigner MYWHOOSH_EMAIL et MYWHOOSH_PASSWORD dans le .env",
                 "auth",
             )
+        existing: list[dict[str, Any]] = []
         try:
             existing = mywhoosh.list_custom_workouts(SPORT_BIKE)
             if any(str(w.get("Name") or w.get("name") or "").strip() == workout["Name"] for w in existing):
-                return {"status": "already_present", "seance": preview}
-            mywhoosh.upload_custom_workout(workout, SPORT_BIKE)
+                return {"status": "already_present", "seance": preview, "credits_restants": _credits()}
+            freed = None
+            if _credits() == 0:
+                if not liberer_credit:
+                    return _no_credit_error(existing, preview)
+                freed = _free_oldest_slot(existing)
+                if freed is None:
+                    return _no_credit_error(existing, preview, aucune_liberable=True)
+            try:
+                mywhoosh.upload_custom_workout(workout, SPORT_BIKE)
+            except MyWhooshError as exc:
+                # Crédits illisibles avant l'envoi : le refus de MyWhoosh fait foi.
+                if exc.error_type != "no_credit" or not liberer_credit or freed is not None:
+                    raise
+                freed = _free_oldest_slot(existing)
+                if freed is None:
+                    return _no_credit_error(existing, preview, aucune_liberable=True)
+                mywhoosh.upload_custom_workout(workout, SPORT_BIKE)
+        except MyWhooshError as exc:
+            if exc.error_type == "no_credit":
+                return _no_credit_error(existing, preview)
+            return _error(f"MyWhoosh : {exc}", exc.error_type)
+        out = {"status": "created", "seance": preview, "dossier": "MyWorkout (app MyWhoosh)", "credits_restants": _credits()}
+        if freed is not None:
+            out["seance_supprimee"] = freed
+        return out
+
+    def _credits() -> int | None:
+        try:
+            return mywhoosh.get_credits()  # type: ignore[union-attr]
+        except MyWhooshError as exc:
+            logger.info("crédits MyWhoosh illisibles : %s", exc)
+            return None
+
+    def _ridden_names() -> set[str]:
+        """Noms (normalisés) des séances perso déjà roulées, d'après les sorties MyWhoosh."""
+        rides = mywhoosh.list_activities(limit=_RIDDEN_SCAN)  # type: ignore[union-attr]
+        return {_name_key(r.get("title")) for r in rides if r.get("title")}
+
+    def _slot_list(existing: list[dict[str, Any]], ridden: set[str] | None = None) -> list[dict[str, Any]]:
+        """Séances qui occupent un slot, la plus ancienne d'abord (WorkoutId = horodatage
+        de création en ms)."""
+        rows = [
+            {
+                "workout_id": w.get("WorkoutId"),
+                "nom": w.get("Name"),
+                "duree_minutes": round((w.get("Time") or 0) / 60),
+                "creee_par_coach": w.get("AuthorName") == COACH_AUTHOR,
+                "realisee": _completed(w, ridden or set()),
+            }
+            for w in existing
+        ]
+        return sorted(rows, key=lambda r: r["workout_id"] if isinstance(r["workout_id"], int) else 0)
+
+    async def mywhoosh_cleanup_workouts(dry_run: bool = True) -> dict[str, Any]:
+        """Supprime du dossier « MyWorkout » les séances DÉJÀ RÉALISÉES (une sortie MyWhoosh
+        récente porte leur nom ; `CompletedCount` de MyWhoosh reste à 0) créées par ce serveur (auteur « Mon Coach'IA ») et non utilisées par un plan
+        d'entraînement, pour rendre leurs slots (crédits du Workout Builder). Jamais une séance
+        créée à la main, jamais une séance pas encore faite. Lancé automatiquement chaque
+        dimanche soir sur la VM (scripts/mywhoosh_cleanup.py, minuteur systemd).
+        `dry_run=true` par défaut : liste sans rien supprimer. Sortie : `status` "ok" |
+        "error", `supprimees` (ou `a_supprimer` en dry_run) [{workout_id, nom}], `gardees`
+        [{workout_id, nom, raison}], `credits_restants`."""
+        if mywhoosh is None:
+            return _error(
+                "MyWhoosh non configuré : renseigner MYWHOOSH_EMAIL et MYWHOOSH_PASSWORD dans le .env",
+                "auth",
+            )
+        try:
+            existing = mywhoosh.list_custom_workouts(SPORT_BIKE)
+            ridden = _ridden_names()
         except MyWhooshError as exc:
             return _error(f"MyWhoosh : {exc}", exc.error_type)
-        return {"status": "created", "seance": preview, "dossier": "MyWorkout (app MyWhoosh)"}
+        removed: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for row in _slot_list(existing, ridden):
+            ident = {"workout_id": row["workout_id"], "nom": row["nom"]}
+            if not row["creee_par_coach"]:
+                kept.append({**ident, "raison": "créée à la main"})
+                continue
+            if not row["realisee"]:
+                kept.append({**ident, "raison": "pas encore réalisée"})
+                continue
+            try:
+                if mywhoosh.workout_used_by_plans(row["workout_id"], SPORT_BIKE):
+                    kept.append({**ident, "raison": "utilisée par un plan d'entraînement"})
+                    continue
+                if not dry_run:
+                    mywhoosh.delete_custom_workout(row["workout_id"], SPORT_BIKE)
+                removed.append(ident)
+            except MyWhooshError as exc:
+                errors.append({**ident, "message": str(exc)})
+        out: dict[str, Any] = {
+            "status": "error" if errors and not removed else "ok",
+            "dry_run": dry_run,
+            "a_supprimer" if dry_run else "supprimees": removed,
+            "gardees": kept,
+            "credits_restants": _credits(),
+        }
+        if errors:
+            out["erreurs"] = errors
+        return out
+
+    def _free_oldest_slot(existing: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Supprime la plus ancienne séance créée par ce serveur et non utilisée par un plan."""
+        for row in _slot_list(existing):
+            if not row["creee_par_coach"] or row["workout_id"] is None:
+                continue
+            if mywhoosh.workout_used_by_plans(row["workout_id"], SPORT_BIKE):  # type: ignore[union-attr]
+                continue
+            mywhoosh.delete_custom_workout(row["workout_id"], SPORT_BIKE)  # type: ignore[union-attr]
+            return {"workout_id": row["workout_id"], "nom": row["nom"]}
+        return None
+
+    def _no_credit_error(
+        existing: list[dict[str, Any]], preview: dict[str, Any], *, aucune_liberable: bool = False
+    ) -> dict[str, Any]:
+        slots = _slot_list(existing)
+        if aucune_liberable:
+            cause = (
+                "Aucun slot libre, et aucune séance créée par le coach n'est supprimable "
+                "(séances créées à la main ou utilisées par un plan d'entraînement)."
+            )
+        else:
+            cause = (
+                f"MyWhoosh n'a plus de slot libre pour une séance perso (« You don't have enough "
+                f"credit! ») : chaque séance du dossier MyWorkout en occupe un ({len(slots)} "
+                "séance(s) actuellement)."
+            )
+        solution = (
+            "Solutions : relancer avec liberer_credit=true pour supprimer la plus ancienne séance "
+            "créée par le coach ; ou supprimer des séances sur workout.mywhoosh.com (Workouts > "
+            "mes séances), ce qui rend leur slot ; ou ajouter des slots via l'abonnement du "
+            "Workout Builder (workout.mywhoosh.com > Subscriptions)."
+        )
+        return {
+            **_error(f"{cause} {solution}", "no_credit"),
+            "seance": preview,
+            "credits_restants": 0,
+            "seances_existantes": slots,
+        }
 
     async def mywhoosh_get_ftp(scan: int = 10) -> dict[str, Any]:
         """FTP vélo recalculée depuis le dernier Ramp Test MyWhoosh. MyWhoosh n'expose pas la
@@ -407,4 +586,5 @@ def build_mywhoosh_tools(
         "mywhoosh_sync": mywhoosh_sync,
         "mywhoosh_merge_hr": mywhoosh_merge_hr,
         "mywhoosh_push_workout": mywhoosh_push_workout,
+        "mywhoosh_cleanup_workouts": mywhoosh_cleanup_workouts,
     }

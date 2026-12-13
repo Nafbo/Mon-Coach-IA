@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -25,7 +26,15 @@ DOWNLOAD_URL = "https://service14.mywhoosh.com/v2/rider/profile/download-activit
 # Workout Builder (workout.mywhoosh.com) : même jeton que l'app mobile.
 MY_WORKOUTS_URL = "https://coaching.mywhoosh.com/api/v2/workout-builder/my-workouts"
 WORKOUT_UPLOAD_URL = "https://coaching.mywhoosh.com/api/v2/client/custom-workout-upload"
+# Chaque séance perso occupe un « credit slot » du compte ; supprimer une séance rend son
+# slot (message du Workout Builder : « Your credit slots will revert back to your balance »).
+CREDITS_URL = "https://coaching.mywhoosh.com/api/v2/client/my-credits"
+CHECK_DELETE_URL = "https://coaching.mywhoosh.com/api/v2/custom-workout/check-before-delete"
 _TIMEOUT_S = 30
+# Suppression asynchrone : vérification toutes les 2 s pendant 20 s, deux DELETE au plus.
+_DELETE_ATTEMPTS = 2
+_DELETE_POLLS = 10
+_DELETE_POLL_S = 2
 
 
 class MyWhooshError(Exception):
@@ -36,7 +45,9 @@ class MyWhooshError(Exception):
         self.error_type = error_type
 
 
-def _http(url: str, *, payload: dict[str, Any] | None = None, token: str | None = None) -> bytes:
+def _http(
+    url: str, *, payload: dict[str, Any] | None = None, token: str | None = None, method: str | None = None
+) -> bytes:
     headers = {"Accept": "application/json"}
     body = None
     if payload is not None:
@@ -44,15 +55,28 @@ def _http(url: str, *, payload: dict[str, Any] | None = None, token: str | None 
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
+    req = urllib.request.Request(url, data=body, headers=headers, method=method or ("POST" if body else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
         kind = "auth" if exc.code in (401, 403) else "network"
-        raise MyWhooshError(f"HTTP {exc.code} sur {url.split('?')[0]}", kind) from exc
+        detail = ""
+        try:
+            body_err = json.loads(exc.read() or b"{}")
+            detail = body_err.get("message") if isinstance(body_err, dict) else ""
+        except (ValueError, OSError):
+            pass
+        if detail and _is_credit_message(detail):
+            raise MyWhooshError(detail, "no_credit") from exc
+        raise MyWhooshError(f"HTTP {exc.code} sur {url.split('?')[0]}" + (f" : {detail}" if detail else ""), kind) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise MyWhooshError(f"MyWhoosh injoignable : {exc}") from exc
+
+
+def _is_credit_message(message: str) -> bool:
+    """« You don't have enough credit! » : plus aucun slot libre pour une séance perso."""
+    return "credit" in message.lower()
 
 
 def _json(raw: bytes) -> Any:
@@ -154,16 +178,16 @@ class MyWhooshClient:
             raise MyWhooshError("identifiant utilisateur absent du jeton MyWhoosh", "unknown")
         return str(user_id)
 
-    def _authed_get(self, url: str) -> Any:
+    def _authed_get(self, url: str, method: str = "GET") -> Any:
         if self._token is None:
             self._login()
         try:
-            return _json(_http(url, token=self._token))
+            return _json(_http(url, token=self._token, method=method))
         except MyWhooshError as exc:
             if exc.error_type != "auth":
                 raise
             self._login()
-            return _json(_http(url, token=self._token))
+            return _json(_http(url, token=self._token, method=method))
 
     def list_custom_workouts(self, sport: int = 0) -> list[dict[str, Any]]:
         """Séances perso du dossier « MyWorkout » (0 = vélo)."""
@@ -178,8 +202,42 @@ class MyWhooshClient:
         payload = {"UserId": self._user_id(), "SportsModeType": sport, "WorkoutsData": [workout]}
         data = self._authed(WORKOUT_UPLOAD_URL, payload)
         if isinstance(data, dict) and data.get("status") is False:
-            raise MyWhooshError(f"séance refusée par MyWhoosh : {data.get('message') or 'raison inconnue'}", "unknown")
+            message = str(data.get("message") or "raison inconnue")
+            kind = "no_credit" if _is_credit_message(message) else "unknown"
+            raise MyWhooshError(f"séance refusée par MyWhoosh : {message}", kind)
         return data
+
+    def get_credits(self) -> int | None:
+        """Slots libres pour de nouvelles séances perso (`CurrentCredits` de « my-credits »,
+        l'appel du badge de crédits du Workout Builder) ; None si la réponse est illisible."""
+        data = self._authed_get(CREDITS_URL)
+        inner = data.get("data") if isinstance(data, dict) else None
+        value = inner.get("CurrentCredits") if isinstance(inner, dict) else None
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def workout_used_by_plans(self, workout_id: int | str, sport: int = 0) -> list[Any]:
+        """Plans d'entraînement qui utilisent la séance (contrôle du Workout Builder avant
+        suppression) ; liste vide = suppression sans effet de bord."""
+        data = self._authed_get(f"{CHECK_DELETE_URL}/{sport}/{workout_id}", method="POST")
+        if isinstance(data, dict) and data.get("error") is True and isinstance(data.get("data"), list):
+            return data["data"]
+        return []
+
+    def delete_custom_workout(self, workout_id: int | str, sport: int = 0) -> Any:
+        """Supprime une séance perso de « MyWorkout » et rend son slot (DELETE du Workout
+        Builder). La suppression est asynchrone (« Custom workout is being deleted. ») et des
+        DELETE trop rapprochés sont perdus (constaté le 13/12/2026 : 2 sur 5 appliqués) : on
+        attend que la séance ait disparu de la liste, avec un second DELETE si besoin."""
+        for attempt in range(_DELETE_ATTEMPTS):
+            data = self._authed_get(f"{WORKOUT_UPLOAD_URL}/{sport}/{workout_id}", method="DELETE")
+            if isinstance(data, dict) and (data.get("status") is False or data.get("error") is True):
+                raise MyWhooshError(f"suppression refusée par MyWhoosh : {data.get('message') or 'raison inconnue'}", "unknown")
+            for _ in range(_DELETE_POLLS):
+                time.sleep(_DELETE_POLL_S)
+                ids = {str(w.get("WorkoutId")) for w in self.list_custom_workouts(sport)}
+                if str(workout_id) not in ids:
+                    return data
+        raise MyWhooshError(f"suppression de la séance {workout_id} acceptée mais non appliquée par MyWhoosh", "unknown")
 
     def download_fit(self, activity: dict[str, Any]) -> bytes:
         file_id = activity.get("activityFileId")

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
@@ -463,3 +464,144 @@ async def test_get_ftp_reports_garmin_activity_mean_power_and_duration(garmin: M
     assert result["activity_id"] == 42
     assert result["puissance_moyenne_test_w"] == 210  # moyenne de 150 à 269 W
     assert result["duree_test_s"] == 120
+
+
+# -- crédits du Workout Builder ------------------------------------------------------------
+
+_SLOTS = [
+    {"WorkoutId": 1795000000000, "Name": "21/11 - Reprise cadence", "Time": 4140, "AuthorName": "Mon Coach'IA"},
+    {"WorkoutId": 1794000000000, "Name": "Ma séance perso", "Time": 3600, "AuthorName": "Victor"},
+    {"WorkoutId": 1796000000000, "Name": "05/12 - Seuil", "Time": 3600, "AuthorName": "Mon Coach'IA"},
+]
+
+
+@pytest.fixture
+def full(mywhoosh: MagicMock) -> MagicMock:
+    mywhoosh.list_custom_workouts.return_value = [dict(w) for w in _SLOTS]
+    mywhoosh.get_credits.return_value = 0
+    mywhoosh.workout_used_by_plans.return_value = []
+    return mywhoosh
+
+
+async def test_no_credit_explains_cause_and_solutions(garmin: MagicMock, full: MagicMock) -> None:
+    result = await build_mywhoosh_tools(garmin, full)["mywhoosh_push_workout"]("Test 10 min", THRESHOLD_BLOCKS[:1], dry_run=False)
+
+    assert result["status"] == "error" and result["error_type"] == "no_credit"
+    assert "enough credit" in result["message"] and "liberer_credit=true" in result["message"]
+    assert "workout.mywhoosh.com" in result["message"]
+    assert [s["nom"] for s in result["seances_existantes"]] == ["Ma séance perso", "21/11 - Reprise cadence", "05/12 - Seuil"]
+    full.upload_custom_workout.assert_not_called()
+    full.delete_custom_workout.assert_not_called()
+
+
+async def test_liberer_credit_deletes_oldest_coach_workout_only(garmin: MagicMock, full: MagicMock) -> None:
+    full.get_credits.side_effect = [0, 0]
+    result = await build_mywhoosh_tools(garmin, full)["mywhoosh_push_workout"](
+        "Test 10 min", THRESHOLD_BLOCKS[:1], dry_run=False, liberer_credit=True
+    )
+
+    assert result["status"] == "created"
+    # La séance perso de l'utilisateur, plus ancienne, n'est jamais touchée.
+    assert result["seance_supprimee"] == {"workout_id": 1795000000000, "nom": "21/11 - Reprise cadence"}
+    full.delete_custom_workout.assert_called_once_with(1795000000000, 0)
+    full.upload_custom_workout.assert_called_once()
+
+
+async def test_liberer_credit_skips_workouts_used_by_a_plan(garmin: MagicMock, full: MagicMock) -> None:
+    full.workout_used_by_plans.side_effect = lambda wid, sport: ["Plan hiver"] if wid == 1795000000000 else []
+    result = await build_mywhoosh_tools(garmin, full)["mywhoosh_push_workout"](
+        "Test 10 min", THRESHOLD_BLOCKS[:1], dry_run=False, liberer_credit=True
+    )
+    assert result["seance_supprimee"]["workout_id"] == 1796000000000
+
+
+async def test_upload_refused_for_credit_when_credits_unreadable(garmin: MagicMock, full: MagicMock) -> None:
+    full.get_credits.side_effect = MyWhooshError("HTTP 500", "network")
+    full.upload_custom_workout.side_effect = MyWhooshError(
+        "séance refusée par MyWhoosh : You don't have enough credit!", "no_credit"
+    )
+    result = await build_mywhoosh_tools(garmin, full)["mywhoosh_push_workout"]("Test 10 min", THRESHOLD_BLOCKS[:1], dry_run=False)
+    assert result["error_type"] == "no_credit" and len(result["seances_existantes"]) == 3
+
+
+def test_credit_message_detected_in_client() -> None:
+    from src.mywhoosh_client import _is_credit_message
+
+    assert _is_credit_message("You don't have enough credit!")
+    assert not _is_credit_message("Invalid token")
+
+
+# -- nettoyage du dimanche ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def library(mywhoosh: MagicMock) -> MagicMock:
+    mywhoosh.list_custom_workouts.return_value = [
+        # Réalisée : une sortie porte son nom, accents supprimés par MyWhoosh (« Vlo »).
+        {"WorkoutId": 1, "Name": "21/11 - Vélo HT Reprise cadence", "AuthorName": "Mon Coach'IA", "CompletedCount": 0},
+        {"WorkoutId": 2, "Name": "Ma séance perso", "AuthorName": "Victor", "CompletedCount": 0},
+        {"WorkoutId": 3, "Name": "14/12 - Seuil", "AuthorName": "Mon Coach'IA", "CompletedCount": 0},
+        {"WorkoutId": 4, "Name": "05/12 - VO2", "AuthorName": "Mon Coach'IA", "CompletedCount": 2},
+    ]
+    mywhoosh.list_activities.return_value = [
+        {"title": "MyWhoosh - 21/11 - Vlo HT Reprise cadence"},
+        {"title": "MyWhoosh - Ma sance perso"},
+        {"title": "MyWhoosh - Tour de Corse"},
+    ]
+    mywhoosh.workout_used_by_plans.side_effect = lambda wid, sport: ["Plan hiver"] if wid == 4 else []
+    mywhoosh.get_credits.return_value = 3
+    return mywhoosh
+
+
+async def test_cleanup_deletes_only_completed_coach_workouts(garmin: MagicMock, library: MagicMock) -> None:
+    result = await build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"](dry_run=False)
+
+    assert result["status"] == "ok" and result["supprimees"] == [{"workout_id": 1, "nom": "21/11 - Vélo HT Reprise cadence"}]
+    library.delete_custom_workout.assert_called_once_with(1, 0)
+    raisons = {g["workout_id"]: g["raison"] for g in result["gardees"]}
+    assert raisons == {2: "créée à la main", 3: "pas encore réalisée", 4: "utilisée par un plan d'entraînement"}
+    assert result["credits_restants"] == 3
+
+
+async def test_cleanup_dry_run_deletes_nothing(garmin: MagicMock, library: MagicMock) -> None:
+    result = await build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"]()
+    assert result["dry_run"] is True and [w["workout_id"] for w in result["a_supprimer"]] == [1]
+    library.delete_custom_workout.assert_not_called()
+
+
+async def test_cleanup_reports_delete_errors(garmin: MagicMock, library: MagicMock) -> None:
+    library.delete_custom_workout.side_effect = MyWhooshError("suppression refusée par MyWhoosh : boom", "unknown")
+    result = await build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"](dry_run=False)
+    assert result["status"] == "error" and result["erreurs"][0]["workout_id"] == 1 and result["supprimees"] == []
+
+
+def test_ride_title_matches_workout_name_without_accents() -> None:
+    from src.tools.mywhoosh_tools import _name_key
+
+    assert _name_key("MyWhoosh - 02/12 - Vlo HT Z2 60min") == _name_key("02/12 - Vélo HT Z2 60min")
+    assert _name_key("MyWhoosh - 28/11 - Vlo HT Force 4x6") != _name_key("28/11 - Vélo HT Sweet spot force 4x8")
+
+
+def test_delete_waits_until_workout_is_gone_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.mywhoosh_client as mc
+
+    monkeypatch.setattr(mc.time, "sleep", lambda s: None)
+    monkeypatch.setattr(mc, "_DELETE_POLLS", 2)
+    client = MyWhooshClient("a@b.c", "pw", device_id="d")
+    client._token = "t"
+    deletes: list[str] = []
+    lists = iter([[{"WorkoutId": 9}], [{"WorkoutId": 9}], [{"WorkoutId": 9}], []])
+
+    def fake_http(url, *, payload=None, token=None, method=None):
+        if method == "DELETE":
+            deletes.append(url)
+            return b'{"status": true, "message": "Custom workout is being deleted."}'
+        return json.dumps({"data": next(lists)}).encode()
+
+    monkeypatch.setattr(mc, "_http", fake_http)
+    client.delete_custom_workout(9)
+    assert len(deletes) == 2  # premier DELETE perdu, second appliqué
+
+    lists = iter([[{"WorkoutId": 9}]] * 4)
+    with pytest.raises(MyWhooshError, match="non appliquée"):
+        client.delete_custom_workout(9)
