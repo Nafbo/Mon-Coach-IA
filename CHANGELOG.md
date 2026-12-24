@@ -4,6 +4,12 @@ Toutes les évolutions sont **additives** : aucune clé de réponse existante n'
 retirée (vérifié par `tests/test_non_regression.py`, schémas figés le 17/10/2026), sauf
 l'exception signalée au 17/10/2026 (matin) pour `garmin_get_training_status`.
 
+## 2026-12-24 (soir) — MyWhoosh : suppression des séances non réalisées
+
+### Ajouté (comportement par défaut et nettoyage du dimanche inchangés)
+- `mywhoosh_cleanup_workouts` : `inclure_non_realisees` et `inclure_manuelles` (false par
+  défaut) ; `realisee` et `creee_par_coach` sur chaque séance supprimée ou à supprimer.
+
 ## 2026-12-24 — Données de récupération (VFC, préparation, stress, respiration…)
 
 ### Ajouté (additif : aucun champ existant renommé ni retiré)

@@ -556,7 +556,9 @@ def library(mywhoosh: MagicMock) -> MagicMock:
 async def test_cleanup_deletes_only_completed_coach_workouts(garmin: MagicMock, library: MagicMock) -> None:
     result = await build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"](dry_run=False)
 
-    assert result["status"] == "ok" and result["supprimees"] == [{"workout_id": 1, "nom": "21/11 - Vélo HT Reprise cadence"}]
+    assert result["status"] == "ok" and result["supprimees"] == [
+        {"workout_id": 1, "nom": "21/11 - Vélo HT Reprise cadence", "realisee": True, "creee_par_coach": True}
+    ]
     library.delete_custom_workout.assert_called_once_with(1, 0)
     raisons = {g["workout_id"]: g["raison"] for g in result["gardees"]}
     assert raisons == {2: "créée à la main", 3: "pas encore réalisée", 4: "utilisée par un plan d'entraînement"}
@@ -567,6 +569,29 @@ async def test_cleanup_dry_run_deletes_nothing(garmin: MagicMock, library: Magic
     result = await build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"]()
     assert result["dry_run"] is True and [w["workout_id"] for w in result["a_supprimer"]] == [1]
     library.delete_custom_workout.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("options", "deleted"),
+    [
+        ({"inclure_non_realisees": True}, [1, 3]),
+        ({"inclure_non_realisees": True, "inclure_manuelles": True}, [1, 2, 3]),
+    ],
+)
+async def test_cleanup_can_include_unridden_and_manual(
+    garmin: MagicMock, library: MagicMock, options: dict, deleted: list[int]
+) -> None:
+    tool = build_mywhoosh_tools(garmin, library)["mywhoosh_cleanup_workouts"]
+
+    preview = await tool(**options)
+    library.delete_custom_workout.assert_not_called()
+    result = await tool(dry_run=False, **options)
+
+    assert [w["workout_id"] for w in preview["a_supprimer"]] == deleted
+    assert [w["workout_id"] for w in result["supprimees"]] == deleted
+    assert [c.args[0] for c in library.delete_custom_workout.call_args_list] == deleted
+    # Une séance utilisée par un plan reste protégée, quelles que soient les options.
+    assert {g["workout_id"]: g["raison"] for g in result["gardees"]}[4] == "utilisée par un plan d'entraînement"
 
 
 async def test_cleanup_reports_delete_errors(garmin: MagicMock, library: MagicMock) -> None:

@@ -426,14 +426,21 @@ def build_mywhoosh_tools(
         ]
         return sorted(rows, key=lambda r: r["workout_id"] if isinstance(r["workout_id"], int) else 0)
 
-    async def mywhoosh_cleanup_workouts(dry_run: bool = True) -> dict[str, Any]:
-        """Supprime du dossier « MyWorkout » les séances DÉJÀ RÉALISÉES (une sortie MyWhoosh
+    async def mywhoosh_cleanup_workouts(
+        dry_run: bool = True, inclure_non_realisees: bool = False, inclure_manuelles: bool = False
+    ) -> dict[str, Any]:
+        """Supprime du dossier « MyWorkout », par défaut, les séances DÉJÀ RÉALISÉES (une sortie MyWhoosh
         récente porte leur nom ; `CompletedCount` de MyWhoosh reste à 0) créées par ce serveur (auteur « Mon Coach'IA ») et non utilisées par un plan
-        d'entraînement, pour rendre leurs slots (crédits du Workout Builder). Jamais une séance
-        créée à la main, jamais une séance pas encore faite. Lancé automatiquement chaque
-        dimanche soir sur la VM (scripts/mywhoosh_cleanup.py, minuteur systemd).
-        `dry_run=true` par défaut : liste sans rien supprimer. Sortie : `status` "ok" |
-        "error", `supprimees` (ou `a_supprimer` en dry_run) [{workout_id, nom}], `gardees`
+        d'entraînement, pour rendre leurs slots (crédits du Workout Builder).
+        `inclure_non_realisees=true` : aussi les séances PAS ENCORE FAITES.
+        `inclure_manuelles=true` : aussi les séances créées à la main (réalisées, ou toutes
+        avec `inclure_non_realisees`). Les deux à true = vider tout le dossier, sauf les
+        séances utilisées par un plan, toujours gardées. La suppression est DÉFINITIVE :
+        appeler d'abord en `dry_run=true` (défaut, liste sans rien supprimer), montrer
+        `a_supprimer` à l'utilisateur et ne relancer avec `dry_run=false` qu'après son accord
+        explicite. Le nettoyage automatique du dimanche soir sur la VM n'utilise aucune des
+        deux options. Sortie : `status` "ok" | "error", `supprimees` (ou `a_supprimer` en
+        dry_run) [{workout_id, nom, realisee, creee_par_coach}], `gardees`
         [{workout_id, nom, raison}], `credits_restants`."""
         if mywhoosh is None:
             return _error(
@@ -450,10 +457,10 @@ def build_mywhoosh_tools(
         errors: list[dict[str, Any]] = []
         for row in _slot_list(existing, ridden):
             ident = {"workout_id": row["workout_id"], "nom": row["nom"]}
-            if not row["creee_par_coach"]:
+            if not row["creee_par_coach"] and not inclure_manuelles:
                 kept.append({**ident, "raison": "créée à la main"})
                 continue
-            if not row["realisee"]:
+            if not row["realisee"] and not inclure_non_realisees:
                 kept.append({**ident, "raison": "pas encore réalisée"})
                 continue
             try:
@@ -462,7 +469,7 @@ def build_mywhoosh_tools(
                     continue
                 if not dry_run:
                     mywhoosh.delete_custom_workout(row["workout_id"], SPORT_BIKE)
-                removed.append(ident)
+                removed.append({**ident, "realisee": row["realisee"], "creee_par_coach": row["creee_par_coach"]})
             except MyWhooshError as exc:
                 errors.append({**ident, "message": str(exc)})
         out: dict[str, Any] = {
