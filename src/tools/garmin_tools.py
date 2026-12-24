@@ -22,6 +22,15 @@ CACHE_FRESHNESS = timedelta(hours=1)
 # l'ajout de `power_w` / `cadence_rpm` (type "activity_details") sont relues une fois chez
 # Garmin ; une activité terminée ne change plus, le cache reste sans expiration.
 _DETAILS_CACHE_TYPE = "activity_details_v2"
+_RECOVERY_CACHE_TYPES = (
+    "hrv",
+    "training_readiness",
+    "health_status",
+    "stress",
+    "respiration",
+    "skin_temperature",
+    "recovery_trends",
+)
 
 
 def _get_cached(
@@ -75,6 +84,16 @@ def _availability(block: dict[str, Any]) -> str:
     if block.get("availability") in ("ok", "zero", "empty", "error"):
         return block["availability"]
     return {"ok": "ok", "no_data": "empty"}.get(block.get("status"), "error")
+
+
+def _cacheable(payload: dict[str, Any]) -> bool:
+    """Ni une absence de donnée, ni une réponse amputée par une panne partielle : les deux
+    doivent être relues chez Garmin dès l'appel suivant."""
+    return (
+        payload.get("status") != "no_data"
+        and payload.get("durations_status") != "error"
+        and not payload.get("metrics_in_error")
+    )
 
 
 def _garmin_error(exc: Exception) -> dict[str, Any]:
@@ -224,6 +243,14 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
                 continue
             _store_cache(conn, type_, date_keys[type_], payload)
 
+        # Les données de récupération ne sont pas relues ici : leur cache du jour est vidé pour
+        # que le prochain appel de leur tool aille chercher les valeurs d'après la synchro.
+        conn.executemany(
+            "DELETE FROM garmin_cache WHERE type = ? AND date LIKE ?",
+            [(type_, f"{today.isoformat()}%") for type_ in _RECOVERY_CACHE_TYPES],
+        )
+        conn.commit()
+
         synced_at = now_paris().isoformat()
         return {"status": "ok", "synced_at": synced_at, "last_sync": _last_sync()}
 
@@ -247,7 +274,7 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
                 cached = fetch()
             except Exception as exc:
                 return _garmin_error(exc)
-            if cached.get("status") != "no_data":
+            if _cacheable(cached):
                 _store_cache(conn, type_, key, cached)
         return {"status": "ok", **cached}
 
@@ -317,6 +344,117 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
         iso = target_date.isoformat()
         result = _fetch_cached("sleep", iso, lambda: client.get_sleep(iso), force_refresh=force_refresh)
         return result if result.get("error") else {"date": iso, **result}
+
+    def _daily_recovery(
+        type_: str, date_str: str | None, fetch: Callable[[str], dict[str, Any]], force_refresh: bool
+    ) -> dict[str, Any]:
+        """Corps commun des tools de récupération : date, cache 1h, `provisoire`."""
+        try:
+            target_date = _parse_date(date_str)
+        except ValueError:
+            return _error(f"Date invalide : {date_str}")
+        iso = target_date.isoformat()
+        result = _fetch_cached(type_, iso, lambda: fetch(iso), force_refresh=force_refresh)
+        if result.get("error"):
+            return result
+        return {"date": iso, "provisoire": target_date == today_paris(), **result}
+
+    async def garmin_get_hrv(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """VFC (variabilité de la fréquence cardiaque, en ms) de la nuit se terminant le jour
+        `date` (YYYY-MM-DD, défaut aujourd'hui) : `last_night_avg_ms` (moyenne de la nuit),
+        `last_night_5min_high_ms`, `weekly_avg_ms` (moyenne 7 jours Garmin),
+        `baseline_low_ms` / `baseline_high_ms` (plage de référence personnelle),
+        `baseline_low_upper_ms` (seuil sous lequel Garmin juge la VFC basse), `garmin_status`
+        et `garmin_feedback` (libellés bruts). Pendant la calibration (environ 3 semaines de
+        port la nuit), moyenne 7 jours et plage valent null, `garmin_status` "NONE" et
+        `garmin_feedback` "ONBOARDING_…". `measured_on` : jour de la mesure ;
+        `sleep_start_at`, `sleep_end_at`, `calculated_at` en ISO Europe/Paris. `status` :
+        "ok" | "no_data" (nuit absente : null, jamais 0) | erreur (`error_type`, `message`).
+        `availability` : "ok" | "zero" | "empty"."""
+        return _daily_recovery("hrv", date, client.get_hrv, force_refresh)
+
+    async def garmin_get_training_readiness(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Préparation à l'entraînement Garmin du jour `date` (YYYY-MM-DD, défaut
+        aujourd'hui). `morning` : score calculé au réveil (null si Garmin n'en a pas calculé
+        avant 14h) ; `latest` : dernier score de la journée ; tous deux sur l'appareil
+        principal. `latest_other_device` : dernier score d'une autre montre du compte, null
+        sinon (peut différer de `latest`). Chaque bloc : `score` (0-100), `level`,
+        `calculated_at` (ISO Europe/Paris), `context` (cause du recalcul), `feedback`,
+        `recovery_time_minutes` (temps de récupération restant en MINUTES, à l'heure
+        `calculated_at`), `sleep_score`, `acute_load`, `factors` (`sleep`, `recovery_time`,
+        `acute_load`, `hrv`, `sleep_history`, `stress_history` : `percent` 0-100 et
+        `feedback`, null si Garmin n'a pas évalué le facteur), `device_id`. `status` :
+        "ok" | "no_data" | erreur (`error_type`, `message`). `availability` : "ok" | "zero" |
+        "empty"."""
+        return _daily_recovery("training_readiness", date, client.get_training_readiness, force_refresh)
+
+    async def garmin_get_health_status(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Health Status Garmin de la nuit se terminant le jour `date` (YYYY-MM-DD, défaut
+        aujourd'hui). `metrics` : `hrv` (ms), `sleep_heart_rate` (FC moyenne de la nuit en
+        bpm, pas la FC de repos), `respiration` (respirations/min), `spo2` (%),
+        `skin_temp_deviation` (écart à la normale en °C). Chaque mesure : `value`, `unit`,
+        `usual_low` / `usual_high` (plage habituelle), `vs_usual_range` ("below" | "within" |
+        "above"), `garmin_status` et `garmin_percentage` (valeurs brutes Garmin). Tant que la
+        plage n'est pas établie (`garmin_status` "ONBOARDING" ou "UNKNOWN"), bornes et écart
+        valent null. `outliers_count` : nombre de mesures hors plage selon Garmin ;
+        `measured_on`, `updated_at` (ISO Europe/Paris). `status` : "ok" | "no_data" | erreur
+        (`error_type`, `message`). `availability` : "ok" | "zero" | "empty"."""
+        return _daily_recovery("health_status", date, client.get_health_status, force_refresh)
+
+    async def garmin_get_stress(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Stress Garmin (0-100) de la journée `date` (YYYY-MM-DD, défaut aujourd'hui) :
+        `average`, `max`, `latest` + `latest_at` (dernier point mesuré, ISO Europe/Paris),
+        durées en minutes `rest_minutes` (repos), `low_minutes`, `medium_minutes`,
+        `high_minutes`, plus `activity_minutes` et `uncategorized_minutes` (temps sans niveau
+        de stress). Les codes négatifs de Garmin sont exclus. `durations_status` : "ok" |
+        "no_data" | "error" (durées illisibles, cause dans `durations_error` : ne pas les
+        lire comme absentes). `provisoire` : true pour le jour en cours. `status` : "ok" |
+        "no_data" (valeurs null) | erreur (`error_type`, `message`). `availability` : "ok" |
+        "zero" | "empty"."""
+        return _daily_recovery("stress", date, client.get_stress, force_refresh)
+
+    async def garmin_get_respiration(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Fréquence respiratoire (respirations/min) du jour `date` (YYYY-MM-DD, défaut
+        aujourd'hui) : `avg_sleep` (nuit se terminant ce jour), `avg_waking` (éveil), `min` /
+        `max` (journée entière, nuit comprise), `latest` + `latest_at`, `sleep_start_at`,
+        `sleep_end_at` (ISO Europe/Paris). `provisoire` : true pour le jour en cours.
+        `status` : "ok" | "no_data" (valeurs null) | erreur (`error_type`, `message`).
+        `availability` : "ok" | "zero" | "empty"."""
+        return _daily_recovery("respiration", date, client.get_respiration, force_refresh)
+
+    async def garmin_get_skin_temperature(date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Température cutanée de la nuit se terminant le jour `date` (YYYY-MM-DD, défaut
+        aujourd'hui) : `deviation_c`, écart en °C à la normale personnelle (négatif = plus
+        froid ; 0.0 est une vraie mesure). Garmin ne fournit pas de température absolue.
+        `calibration_days` : compteur de calibration Garmin (brut) ; l'écart est null les
+        premières nuits. `measured_on`, `sleep_start_at`, `sleep_end_at` (ISO Europe/Paris).
+        `status` : "ok" | "no_data" | erreur (`error_type`, `message`). `availability` :
+        "ok" | "empty"."""
+        return _daily_recovery("skin_temperature", date, client.get_skin_temperature, force_refresh)
+
+    async def garmin_get_recovery_trends(
+        end_date: str | None = None, days: int = 28, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        """Tendances de récupération sur les `days` jours (1 à 90, défaut 28) se terminant à
+        `end_date` inclus (YYYY-MM-DD, défaut aujourd'hui). `daily` : une ligne par jour avec
+        `date`, `hrv_ms`, `resting_hr` (bpm), `sleep_minutes`, `sleep_score` (null si absent).
+        `averages` : pour chaque mesure, `avg_7d` et `avg_28d` = {`value`, `valid_days`},
+        sur les 7 et 28 derniers jours calendaires ; les jours sans donnée n'entrent pas dans
+        la moyenne et `valid_days` dit combien de jours ont servi (toujours sur 28 jours, même
+        si `days` est plus petit). `metrics_in_error` : mesures illisibles ({`type`,
+        `message`}), dont la moyenne vaut null : panne, pas absence de données. `status` :
+        "ok" | "no_data" | erreur (`error_type`, `message`). `availability` : "ok" | "zero" |
+        "empty"."""
+        try:
+            end = _parse_date(end_date)
+        except ValueError:
+            return _error(f"Date invalide : {end_date}")
+        if not 1 <= days <= 90:
+            return _error(f"days doit être compris entre 1 et 90 : {days}")
+        key = f"{end.isoformat()}:days={days}"
+        return _fetch_cached(
+            "recovery_trends", key, lambda: client.get_recovery_trends(end, days), force_refresh=force_refresh
+        )
 
     async def garmin_get_recent_activities(days: int = 7, force_refresh: bool = False) -> dict[str, Any]:
         """Activités des `days` derniers jours (plus récentes en premier).
@@ -423,9 +561,12 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
         défaut aujourd'hui). Blocs, mêmes formats que les tools unitaires :
         `sleep`, `body_battery`, `resting_hr`, `training_status` (libellé, charges),
         `training_load` (aiguë/chronique, ratio, statut), `training_load_balance` (charge par
-        filière), `lactate_threshold`, `vo2max`.
+        filière), `lactate_threshold`, `vo2max`, `hrv` (VFC de la nuit),
+        `training_readiness` (score du matin et dernier score), `health_status` (mesures de la
+        nuit et plages habituelles, dont l'écart de température cutanée), `stress`,
+        `respiration`.
 
-        Chaque bloc porte son `status` ("ok" | "no_data" | "error" + `message`) et son
+        Chaque bloc porte son `status` ("ok" | "no_data" | "error" + `message`, `error_type`) et son
         `availability` : "ok" | "zero" (valeur présente mais à 0, non exploitable) | "empty"
         (pas de donnée) | "error" — récapitulé dans `data_availability`. `status` global :
         "error" seulement si tous les blocs sont en erreur, sinon "ok" — `blocks_in_error` /
@@ -446,7 +587,7 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
         # Les blocs "ok" du jour alimentent le cache des tools unitaires (mêmes clés).
         if target_date == today_paris():
             for type_, payload in blocks.items():
-                if payload.get("status") == "ok":
+                if payload.get("status") == "ok" and _cacheable(payload):
                     _store_cache(conn, type_, target_date.isoformat(), payload)
 
         in_error = [name for name, b in blocks.items() if b.get("status") == "error"]
@@ -1058,6 +1199,13 @@ def build_garmin_tools(client: GarminClient, conn: sqlite3.Connection) -> dict[s
         "garmin_get_vo2max": garmin_get_vo2max,
         "garmin_get_resting_hr": garmin_get_resting_hr,
         "garmin_get_sleep": garmin_get_sleep,
+        "garmin_get_hrv": garmin_get_hrv,
+        "garmin_get_training_readiness": garmin_get_training_readiness,
+        "garmin_get_health_status": garmin_get_health_status,
+        "garmin_get_stress": garmin_get_stress,
+        "garmin_get_respiration": garmin_get_respiration,
+        "garmin_get_skin_temperature": garmin_get_skin_temperature,
+        "garmin_get_recovery_trends": garmin_get_recovery_trends,
         "garmin_get_recent_activities": garmin_get_recent_activities,
         "garmin_get_training_load": garmin_get_training_load,
         "garmin_get_training_load_balance": garmin_get_training_load_balance,

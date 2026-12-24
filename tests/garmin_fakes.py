@@ -44,6 +44,116 @@ def _swim_splits_raw() -> dict:
         length["startTimeGMT"] = (t0 + timedelta(seconds=s["start_s"])).strftime("%Y-%m-%dT%H:%M:%S.0")
     return {"lapDTOs": [{"lengthDTOs": lengths}]}
 
+# -- récupération : structure relevée sur un compte réel le 24/12/2026, valeurs inventées --------
+
+
+def _readiness_raw(timestamp: str, score: int, context: str, *, primary: bool = True, **extra) -> dict:
+    return {
+        "calendarDate": "2026-10-17",
+        "timestamp": timestamp,
+        "deviceId": 1 if primary else 2,
+        "level": "MODERATE",
+        "feedbackShort": "RECOVERY_IN_PROGRESS",
+        "score": score,
+        "sleepScore": 80,
+        "sleepScoreFactorPercent": 75,
+        "sleepScoreFactorFeedback": "GOOD",
+        "recoveryTime": 900,
+        "recoveryTimeFactorPercent": 60,
+        "recoveryTimeFactorFeedback": "MODERATE",
+        "acwrFactorPercent": 70,
+        "acwrFactorFeedback": "GOOD",
+        "acuteLoad": 400,
+        "stressHistoryFactorPercent": 90,
+        "stressHistoryFactorFeedback": "GOOD",
+        "hrvFactorPercent": 0,
+        "hrvFactorFeedback": "NONE",
+        "hrvWeeklyAverage": 511,
+        "sleepHistoryFactorPercent": 85,
+        "sleepHistoryFactorFeedback": "VERY_GOOD",
+        "inputContext": context,
+        "primaryActivityTracker": primary,
+        **extra,
+    }
+
+
+def _health_raw(kind: str, value, low=0.0, high=0.0, status="ONBOARDING", percentage=0.0) -> dict:
+    return {
+        "type": kind,
+        "value": value,
+        "baselineLowerLimit": low,
+        "baselineUpperLimit": high,
+        "status": status,
+        "percentage": percentage,
+        "feedbackKey": "X",
+    }
+
+
+def range_api(path: str, params: dict | None = None):
+    """Faux `connectapi` : Health Status et lectures par plage de dates."""
+    if "/healthstatus/summary/" in path:
+        return {
+            "calendarDate": path.rsplit("/", 1)[1],
+            "updateTimestampUTC": "2026-10-17T06:00:00.123",
+            "outliersCount": 1,
+            "metrics": [
+                _health_raw("HRV", 70.0, 50.0, 65.0, "TEST_STATUS", 12.0),
+                _health_raw("HR", 48.0),
+                _health_raw("SPO2", None, status="UNKNOWN"),
+                _health_raw("SKIN_TEMP_C", 0.0),
+                _health_raw("RESPIRATION", 14.2),
+                _health_raw("SKIN_TEMP_F", 0.0),
+            ],
+        }
+    if "/hrv/daily/" in path:
+        return {"hrvSummaries": [{"calendarDate": "2026-10-16", "lastNightAvg": 60}, {"calendarDate": "2026-10-17", "lastNightAvg": 70}]}
+    if "/userstats-service/" in path:
+        rows = [{"calendarDate": "2026-10-01", "value": 50.0}, {"calendarDate": "2026-10-16", "value": None}, {"calendarDate": "2026-10-17", "value": 46.0}]
+        return {"allMetrics": {"metricsMap": {"WELLNESS_RESTING_HEART_RATE": rows}}}
+    if "/stats/sleep/daily/" in path:
+        return {"individualStats": [{"calendarDate": "2026-10-17", "values": {"totalSleepTimeInSeconds": 27000, "sleepScore": 80}}]}
+    raise AssertionError(f"chemin inattendu : {path}")
+
+
+def add_recovery(g: MagicMock) -> None:
+    g.display_name = "test-user"
+    g.get_hrv_data.return_value = {
+        "hrvSummary": {
+            "calendarDate": "2026-10-17",
+            "weeklyAvg": 62,
+            "lastNightAvg": 70,
+            "lastNight5MinHigh": 95,
+            "baseline": {"lowUpper": 48, "balancedLow": 52, "balancedUpper": 75, "markerValue": 0.5},
+            "status": "BALANCED",
+            "feedbackPhrase": "HRV_BALANCED_1",
+            "createTimeStamp": "2026-10-17T05:30:00.385",
+        },
+        "sleepStartTimestampGMT": "2026-10-16T21:00:00.0",
+        "sleepEndTimestampGMT": "2026-10-17T05:00:00.0",
+    }
+    g.get_training_readiness.return_value = [
+        _readiness_raw("2026-10-17T12:00:00.0", 40, "UPDATE_REALTIME_VARIABLES"),
+        _readiness_raw("2026-10-17T05:30:00.0", 65, "AFTER_WAKEUP_RESET"),
+        _readiness_raw("2026-10-17T17:00:00.0", 55, "AFTER_WAKEUP_RESET", primary=False),
+    ]
+    g.connectapi.side_effect = range_api
+    g.get_stress_data.return_value = {
+        "calendarDate": "2026-10-17",
+        "avgStressLevel": 25,
+        "maxStressLevel": 80,
+        "stressValuesArray": [[1760652000000, 20], [1760652180000, 60], [1760652360000, -1], [1760652540000, -2]],
+    }
+    g.get_respiration_data.return_value = {
+        "calendarDate": "2026-10-17",
+        "sleepStartTimestampGMT": "2026-10-16T21:00:00.0",
+        "sleepEndTimestampGMT": "2026-10-17T05:00:00.0",
+        "lowestRespirationValue": 9.0,
+        "highestRespirationValue": 22.0,
+        "avgWakingRespirationValue": 15.0,
+        "avgSleepRespirationValue": 13.0,
+        "respirationValuesArray": [[1760652000000, 14.0], [1760652120000, -1.0], [1760652240000, -2.0]],
+    }
+
 
 def healthy_client(tmp_path) -> GarminClient:
     client = GarminClient("a@b.com", "pw", str(tmp_path / "tokenstore"))
@@ -106,4 +216,5 @@ def healthy_client(tmp_path) -> GarminClient:
         "lastUsedDeviceUploadTime": 1760682000000,
     }
     g.get_scheduled_workouts.return_value = {"calendarItems": []}
+    add_recovery(g)
     return client

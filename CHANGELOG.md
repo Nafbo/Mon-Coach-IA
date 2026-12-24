@@ -4,6 +4,24 @@ Toutes les évolutions sont **additives** : aucune clé de réponse existante n'
 retirée (vérifié par `tests/test_non_regression.py`, schémas figés le 17/10/2026), sauf
 l'exception signalée au 17/10/2026 (matin) pour `garmin_get_training_status`.
 
+## 2026-12-24 — Données de récupération (VFC, préparation, stress, respiration…)
+
+### Ajouté (additif : aucun champ existant renommé ni retiré)
+- `garmin_get_hrv`, `garmin_get_training_readiness`, `garmin_get_health_status`,
+  `garmin_get_stress`, `garmin_get_respiration`, `garmin_get_skin_temperature`,
+  `garmin_get_recovery_trends`.
+- `garmin_get_daily_snapshot` : blocs `hrv`, `training_readiness`, `health_status`, `stress`,
+  `respiration`, repris dans `data_availability`, `blocks_in_error` et `blocks_no_data` ;
+  `error_type` sur chaque bloc en erreur.
+- `garmin_sync` vide le cache du jour des nouveaux tools.
+- Une réponse amputée par une panne partielle n'est jamais mise en cache.
+
+### Vérifié sur le compte réel (24/12/2026)
+- Chaque tool sur le jour même et la veille ; tendances identiques à `garmin_get_sleep` et
+  `garmin_get_resting_hr` sur ces deux dates.
+- Non vérifié en réel : moyenne 7 jours de VFC et plages habituelles, pas encore calculées par
+  Garmin (bracelet en calibration).
+
 ## 2026-12-13 — Crédits MyWhoosh : erreur explicite et nettoyage du dimanche
 
 ### Corrigé

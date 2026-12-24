@@ -252,7 +252,7 @@ permanent change, sa clé est versionnée (ex. `activity_weather_v2`).
 
 ## Tools MCP exposés
 
-34 tools au total. La description détaillée de chaque tool (entrées, sorties, unités, états
+41 tools au total. La description détaillée de chaque tool (entrées, sorties, unités, états
 d'erreur) est sa docstring dans `src/tools/garmin_tools.py` / `src/tools/mywhoosh_tools.py` /
 `src/tools/operational_tools.py` :
 c'est elle que le client MCP reçoit comme description du tool.
@@ -287,9 +287,9 @@ c'est elle que le client MCP reçoit comme description du tool.
 
 | Tool | Rôle |
 |---|---|
-| `garmin_get_daily_snapshot` | **Point d'entrée de l'analyse quotidienne** : sommeil, Body Battery, FC repos, statut/charge d'entraînement (aiguë, chronique, ratio), charge par filière, seuil lactique, VO2max en un appel, chaque bloc avec son `status` et son `availability` (ok/zero/empty/error), `last_sync` |
+| `garmin_get_daily_snapshot` | **Point d'entrée de l'analyse quotidienne** : sommeil, Body Battery, FC repos, statut/charge d'entraînement (aiguë, chronique, ratio), charge par filière, seuil lactique, VO2max, VFC, préparation à l'entraînement, Health Status, stress et respiration en un appel, chaque bloc avec son `status` et son `availability` (ok/zero/empty/error), `last_sync` |
 | `garmin_health_check` | **À appeler avant toute analyse** (aucun argument, ne lève jamais, jamais mis en cache) : vrais appels authentifiés, `status` + `error {type, message}`, `last_sync` (dernière synchro montre), `latest_activity`, `data_availability` (activities ok/empty/error ; sommeil, Body Battery, FC repos ok/zero/empty/error) |
-| `garmin_sync` | Rafraîchit toutes les données du jour en une fois, écrit dans `garmin_cache` ; renvoie `last_sync` |
+| `garmin_sync` | Rafraîchit les données du jour en une fois, écrit dans `garmin_cache` ; vide le cache du jour des tools de récupération (relus à leur prochain appel) ; renvoie `last_sync` |
 | `garmin_get_training_status` | Libellé Garmin (`training_status`) + charge aiguë/chronique |
 | `garmin_get_body_battery` | Niveau au réveil (`at_wake`), `min`/`max` du jour, dernier niveau (`latest`, `latest_at`), cumuls `charged`/`drained` ; `value` = `latest` (compat.) |
 | `garmin_get_vo2max` | VO2max course/vélo, date réelle de la valeur |
@@ -300,6 +300,42 @@ c'est elle que le client MCP reçoit comme description du tool.
 | `garmin_get_training_load_balance` | Répartition mensuelle de charge (aérobie faible/élevée/anaérobique) |
 | `garmin_get_lactate_threshold` | Seuil lactique course (FC + allure + puissance) et FTP vélo : `cycling.ftp_watts`, `ftp_date`, `ftp_source` et `cycling.status` (`ok` / `no_data` = aucune FTP vélo chez Garmin / `error`). La FTP vient de `latestFunctionalThresholdPower/CYCLING` : `get_lactate_threshold` de garminconnect ne renvoie que la puissance course |
 | `garmin_get_intensity_minutes` | Minutes d'intensité modérée/vigoureuse vs objectif hebdo |
+
+### Garmin — récupération (cache 1h)
+
+Lecture seule, valeurs Garmin brutes : aucun score calculé par le serveur, aucun conseil.
+Paramètres `date` et `force_refresh` (sauf `garmin_get_recovery_trends`), `measured_on` = jour
+réel de la mesure, `provisoire` = jour en cours.
+
+| Tool | Rôle |
+|---|---|
+| `garmin_get_hrv` | VFC de la nuit (`last_night_avg_ms`), moyenne 7 jours (`weekly_avg_ms`), plage personnelle (`baseline_low_ms` / `baseline_high_ms`), `garmin_status` |
+| `garmin_get_training_readiness` | `morning` (score calculé au réveil) et `latest` (dernier score) de l'appareil principal, `latest_other_device` ; `score`, `level`, `factors`, `calculated_at`, `recovery_time_minutes` (**minutes**, à l'heure du calcul) |
+| `garmin_get_health_status` | `metrics` : `hrv`, `sleep_heart_rate` (FC moyenne de la nuit, pas la FC de repos), `respiration`, `spo2`, `skin_temp_deviation` ; chacune avec `value`, `usual_low` / `usual_high`, `vs_usual_range` (`below` / `within` / `above`), `garmin_status` |
+| `garmin_get_stress` | `average`, `max`, `latest` + `latest_at`, durées en minutes (`rest`, `low`, `medium`, `high`, `activity`, `uncategorized`) ; codes négatifs exclus ; `durations_status` signale une panne sur les seules durées |
+| `garmin_get_respiration` | `avg_sleep`, `avg_waking`, `min` / `max` de la journée (nuit comprise) |
+| `garmin_get_skin_temperature` | `deviation_c` : écart nocturne à la normale (Garmin ne fournit pas de température absolue) |
+| `garmin_get_recovery_trends` | `end_date`, `days` (1 à 90) : `daily` (VFC, FC de repos, durée et score de sommeil) et `averages` 7 / 28 jours avec `valid_days` ; `metrics_in_error` signale une source en panne. 3 appels Garmin pour 28 jours |
+
+Particularités relevées sur un compte réel le 24/12/2026 (bracelet CIRQA + Forerunner 265) :
+
+- **Calibration** : les premières semaines, Garmin ne fournit ni moyenne 7 jours de VFC ni
+  plages habituelles (VFC à `NONE` / `ONBOARDING_1`, Health Status à `ONBOARDING` avec des
+  bornes à `0.0`, converties en `null`). Les noms des bornes de VFC (`balancedLow`,
+  `balancedUpper`, `lowUpper`) viennent du modèle typé de `garminconnect` : **à confirmer sur le
+  compte réel** à la fin de la calibration.
+- **Préparation** : une entrée par recalcul et par appareil. Une seconde montre synchronisée le
+  soir produit aussi un `AFTER_WAKEUP_RESET` : seul l'appareil principal compte, et un réveil
+  calculé après 14h n'est pas un score du matin. `hrvWeeklyAverage` y vaut `511` sans moyenne
+  réelle (sentinelle) : non exposé.
+- **Stress** : le maximum officiel peut dépasser celui de la série (un point toutes les 3 min).
+  Un niveau jamais atteint a une durée `null` mais un pourcentage à `0.0` : rendu comme `0`.
+- **Endpoints par plage et Health Status** : absents de `garminconnect` 0.3.2 (local) et 0.3.9
+  (prod), donc appelés par `connectapi`, commun aux deux. Le sommeil est limité à 28 jours par
+  appel (HTTP 400 au-delà), d'où une lecture par tranches.
+- **FC de repos avant le port continu du bracelet** : elle vient de jours où la montre n'était
+  pas portée la nuit et peut être nettement plus haute ; les moyennes 28 jours qui couvrent un
+  changement d'appareil mélangent les deux.
 
 ### Garmin — activité individuelle (cache sans expiration)
 

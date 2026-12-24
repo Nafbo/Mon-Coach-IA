@@ -12,6 +12,7 @@ from garminconnect import GarminConnectConnectionError
 from src.db import get_connection, init_db
 from src.garmin_client import GarminClient
 from src.tools import garmin_tools as gt
+from tests.garmin_fakes import add_recovery
 
 TODAY = date(2026, 10, 17)
 
@@ -51,6 +52,7 @@ def client(tmp_path) -> GarminClient:
     g.get_lactate_threshold.return_value = {"speed_and_heart_rate": {"heartRate": 177, "speed": 0.369}, "power": {}}
     g.get_max_metrics.return_value = [{"generic": {"vo2MaxValue": 54}}]
     g.get_device_last_used.return_value = {"lastUsedDeviceName": "Forerunner 265", "lastUsedDeviceUploadTime": 1760682000000}
+    add_recovery(g)
     return gc
 
 

@@ -1053,17 +1053,297 @@ class GarminClient:
             },
         }
 
+    # -- récupération (VFC, préparation, Health Status, stress, respiration) ----
+
+    def get_hrv(self, iso_date: str) -> dict[str, Any]:
+        """VFC de la nuit se terminant le jour donné (`get_hrv_data`). Pendant la calibration
+        Garmin (environ trois semaines de port), `weeklyAvg` et `baseline` sont null et le
+        statut vaut "NONE" : constaté sur le compte réel le 24/12/2026."""
+        raw = self._call(self._garmin.get_hrv_data, iso_date)
+        data = raw if isinstance(raw, dict) else {}
+        summary = _as_dict(data.get("hrvSummary"))
+        baseline = _as_dict(summary.get("baseline"))
+        night = summary.get("lastNightAvg")
+        availability = _value_availability(night)
+        ok = availability == "ok"
+        return {
+            # L'état porte sur la nuit demandée ; moyenne 7 jours et plage sont renvoyées
+            # même sans elle, si Garmin les connaît.
+            "status": "ok" if ok else "no_data",
+            "availability": availability,
+            "measured_on": summary.get("calendarDate") if ok else None,
+            "last_night_avg_ms": _positive_or_none(night),
+            "last_night_5min_high_ms": _positive_or_none(summary.get("lastNight5MinHigh")),
+            "weekly_avg_ms": _positive_or_none(summary.get("weeklyAvg")),
+            "baseline_low_ms": _positive_or_none(baseline.get("balancedLow")),
+            "baseline_high_ms": _positive_or_none(baseline.get("balancedUpper")),
+            "baseline_low_upper_ms": _positive_or_none(baseline.get("lowUpper")),
+            "garmin_status": summary.get("status"),
+            "garmin_feedback": summary.get("feedbackPhrase"),
+            "sleep_start_at": _garmin_timestamp_to_iso(data.get("sleepStartTimestampGMT")),
+            "sleep_end_at": _garmin_timestamp_to_iso(data.get("sleepEndTimestampGMT")),
+            "calculated_at": _garmin_timestamp_to_iso(summary.get("createTimeStamp")),
+        }
+
+    def get_training_readiness(self, iso_date: str) -> dict[str, Any]:
+        """Préparation à l'entraînement : score du matin et dernier score de la journée.
+
+        Garmin renvoie une entrée par recalcul ET par appareil, sans ordre global garanti :
+        une seconde montre synchronisée le soir produit elle aussi un "AFTER_WAKEUP_RESET"
+        (constaté à 19h38 le 23/12/2026). `get_morning_training_readiness` de garminconnect
+        prend la première entrée trouvée : on trie donc ici, sur l'appareil principal
+        (`primaryActivityTracker`), et un réveil calculé après 14h n'est pas un score du matin.
+        """
+        raw = self._call(self._garmin.get_training_readiness, iso_date)
+        entries = [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+        scored = sorted(
+            (e for e in entries if _positive_or_none(e.get("score")) is not None),
+            key=lambda e: str(e.get("timestamp") or ""),
+        )
+        if not scored:
+            return {
+                "status": "no_data",
+                "availability": "zero" if any(e.get("score") == 0 for e in entries) else "empty",
+                "measured_on": None,
+                "morning": None,
+                "latest": None,
+                "latest_other_device": None,
+            }
+        primary = [e for e in scored if e.get("primaryActivityTracker")]
+        others = [e for e in scored if not e.get("primaryActivityTracker")] if primary else []
+        main = primary or scored
+        morning = next(
+            (e for e in main if e.get("inputContext") == "AFTER_WAKEUP_RESET" and _is_morning(e.get("timestamp"))),
+            None,
+        )
+        return {
+            "status": "ok",
+            "availability": "ok",
+            "measured_on": main[-1].get("calendarDate"),
+            "morning": _readiness_entry(morning) if morning else None,
+            "latest": _readiness_entry(main[-1]),
+            "latest_other_device": _readiness_entry(others[-1]) if others else None,
+        }
+
+    def get_health_status(self, iso_date: str) -> dict[str, Any]:
+        """Health Status : mesures de la nuit comparées par Garmin à la plage habituelle.
+
+        `get_health_status` n'existe pas dans garminconnect 0.3.2 / 0.3.9 : l'endpoint est
+        appelé directement. Tant que la plage n'est pas établie (`status` "ONBOARDING" ou
+        "UNKNOWN"), Garmin renvoie des bornes à 0.0 : elles deviennent null."""
+        raw = self._call(self._garmin.connectapi, f"/healthstatus-service/healthstatus/summary/{iso_date}")
+        data = raw if isinstance(raw, dict) else {}
+        metrics: dict[str, Any] = {}
+        for item in data.get("metrics") or []:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if not kind or kind == "SKIN_TEMP_F":  # doublon en °F de SKIN_TEMP_C
+                continue
+            name, unit = _HEALTH_METRICS.get(kind, (str(kind).lower(), None))
+            metrics[name] = _health_metric(item, unit, signed=kind == "SKIN_TEMP_C")
+        has_value = any(m["value"] is not None for m in metrics.values())
+        raw_values = [m.get("value") for m in data.get("metrics") or [] if isinstance(m, dict)]
+        return {
+            "status": "ok" if has_value else "no_data",
+            "availability": "ok" if has_value else "zero" if any(v == 0 for v in raw_values) else "empty",
+            "measured_on": data.get("calendarDate") if has_value else None,
+            "updated_at": _garmin_timestamp_to_iso(data.get("updateTimestampUTC")),
+            "outliers_count": _to_int(data.get("outliersCount"), default=None) if has_value else None,
+            "metrics": metrics,
+        }
+
+    def get_stress(self, iso_date: str) -> dict[str, Any]:
+        """Stress de la journée : moyenne et maximum (`get_stress_data`), durées par niveau
+        (résumé quotidien). Les valeurs négatives de la série (-1, -2) sont des codes, jamais
+        des mesures. Le maximum officiel peut dépasser celui de la série, qui n'a qu'un point
+        toutes les 3 minutes."""
+        raw = self._call(self._garmin.get_stress_data, iso_date)
+        data = raw if isinstance(raw, dict) else {}
+        average = _non_negative_or_none(data.get("avgStressLevel"))
+        maximum = _non_negative_or_none(data.get("maxStressLevel"))
+        points = _valid_points(data.get("stressValuesArray"), minimum=0)
+        values = [v for v in (average, maximum, *(p[1] for p in points)) if v is not None]
+        availability = "empty" if not values else "ok" if any(values) else "zero"
+        if availability != "ok":
+            return {
+                "status": "no_data",
+                "availability": availability,
+                "measured_on": None,
+                "average": None,
+                "max": None,
+                "latest": None,
+                "latest_at": None,
+                **dict.fromkeys(_STRESS_DURATIONS),
+                "durations_status": "no_data",
+            }
+        result = {
+            "status": "ok",
+            "availability": "ok",
+            "measured_on": data.get("calendarDate"),
+            "average": average,
+            "max": maximum,
+            "latest": _to_int(points[-1][1], default=None) if points else None,
+            "latest_at": _epoch_ms_to_iso(points[-1][0]) if points else None,
+        }
+        try:
+            # Résumé vide dans le snapshot = lecture en échec : on relit pour connaître l'erreur.
+            summary = self._summary_override.get(iso_date) or self._call(self._garmin.get_user_summary, iso_date)
+        except Exception as exc:  # la moyenne reste valable, mais la panne doit se voir
+            return {
+                **result,
+                **dict.fromkeys(_STRESS_DURATIONS),
+                "durations_status": "error",
+                "durations_error": {"type": classify_error(exc), "message": str(exc)},
+            }
+        durations = _stress_durations(_as_dict(summary))
+        has_durations = any(v is not None for v in durations.values())
+        return {**result, **durations, "durations_status": "ok" if has_durations else "no_data"}
+
+    def get_respiration(self, iso_date: str) -> dict[str, Any]:
+        """Fréquence respiratoire (respirations/min). Sommeil = nuit se terminant le jour
+        donné ; minimum et maximum = journée entière, nuit comprise."""
+        raw = self._call(self._garmin.get_respiration_data, iso_date)
+        data = raw if isinstance(raw, dict) else {}
+        fields = {
+            "avg_sleep": data.get("avgSleepRespirationValue"),
+            "avg_waking": data.get("avgWakingRespirationValue"),
+            "min": data.get("lowestRespirationValue"),
+            "max": data.get("highestRespirationValue"),
+        }
+        values = {name: _positive_or_none(v) for name, v in fields.items()}
+        ok = any(v is not None for v in values.values())
+        points = _valid_points(data.get("respirationValuesArray"), minimum=1)
+        return {
+            "status": "ok" if ok else "no_data",
+            "availability": "ok" if ok else "zero" if any(v == 0 for v in fields.values()) else "empty",
+            "measured_on": data.get("calendarDate") if ok else None,
+            **values,
+            "latest": points[-1][1] if ok and points else None,
+            "latest_at": _epoch_ms_to_iso(points[-1][0]) if ok and points else None,
+            "sleep_start_at": _garmin_timestamp_to_iso(data.get("sleepStartTimestampGMT")),
+            "sleep_end_at": _garmin_timestamp_to_iso(data.get("sleepEndTimestampGMT")),
+        }
+
+    def get_skin_temperature(self, iso_date: str) -> dict[str, Any]:
+        """Écart de température cutanée de la nuit par rapport à la normale personnelle
+        (données de sommeil). Garmin ne fournit pas de température absolue. Un écart de 0.0
+        est une vraie mesure, pas une absence : `availability` ne vaut jamais "zero"."""
+        raw = self._sleep_raw(iso_date)
+        data = raw if isinstance(raw, dict) else {}
+        daily = _as_dict(data.get("dailySleepDTO"))
+        deviation = data.get("avgSkinTempDeviationC")
+        ok = _is_number(deviation)
+        return {
+            "status": "ok" if ok else "no_data",
+            "availability": "ok" if ok else "empty",
+            "measured_on": daily.get("calendarDate") if ok else None,
+            "deviation_c": round(deviation, 1) if ok else None,
+            "calibration_days": _to_int(data.get("skinTempCalibrationDays"), default=None),
+            "sleep_start_at": _epoch_ms_to_iso(daily.get("sleepStartTimestampGMT")) if ok else None,
+            "sleep_end_at": _epoch_ms_to_iso(daily.get("sleepEndTimestampGMT")) if ok else None,
+        }
+
+    def get_recovery_trends(self, end: date, days: int = 28) -> dict[str, Any]:
+        """Valeurs quotidiennes et moyennes 7 / 28 jours (VFC, FC de repos, sommeil), lues par
+        plage de dates : 3 appels pour 28 jours, un de plus par tranche de 28 jours.
+
+        Un jeton refusé ou une limite d'appels fait échouer l'ensemble ; toute autre panne
+        reste limitée à sa source, signalée dans `metrics_in_error`."""
+        # Les moyennes sur 28 jours exigent 28 jours lus, même si moins sont affichés.
+        start = end - timedelta(days=max(days, 28) - 1)
+        sources: tuple[tuple[tuple[str, ...], Callable[[], dict[str, dict[str, Any]]]], ...] = (
+            (("hrv_ms",), lambda: self._hrv_range(start, end)),
+            (("resting_hr",), lambda: self._resting_hr_range(start, end)),
+            (("sleep_minutes", "sleep_score"), lambda: self._sleep_range(start, end)),
+        )
+        by_day: dict[str, dict[str, Any]] = {}
+        errors: dict[str, dict[str, str]] = {}
+        first_error: Exception | None = None
+        for names, fetch in sources:
+            try:
+                rows = fetch()
+            except Exception as exc:
+                if classify_error(exc) in ("auth", "rate_limit"):
+                    raise
+                first_error = first_error or exc
+                errors.update({name: {"type": classify_error(exc), "message": str(exc)} for name in names})
+                continue
+            for day, values in rows.items():
+                by_day.setdefault(day, {}).update(values)
+
+        metrics = [name for names, _ in sources for name in names]
+        window = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+        table = [{"date": d, **{m: _positive_or_none(by_day.get(d, {}).get(m)) for m in metrics}} for d in window]
+        has_value = any(row[m] is not None for row in table for m in metrics)
+        if not has_value and first_error is not None:
+            raise first_error  # une panne ne doit pas passer pour une absence de données
+        zero = any(v == 0 for d in window for v in by_day.get(d, {}).values())
+
+        def average(metric: str, span: int) -> dict[str, Any]:
+            values = [row[metric] for row in table[-span:] if row[metric] is not None]
+            return {"value": round(sum(values) / len(values), 1) if values else None, "valid_days": len(values)}
+
+        return {
+            "status": "ok" if has_value else "no_data",
+            "availability": "ok" if has_value else "zero" if zero else "empty",
+            "start_date": table[-days]["date"],
+            "end_date": end.isoformat(),
+            "days": days,
+            "averages": {
+                m: None if m in errors else {"avg_7d": average(m, 7), "avg_28d": average(m, 28)} for m in metrics
+            },
+            "daily": table[-days:],
+            "metrics_in_error": errors,
+        }
+
+    def _hrv_range(self, start: date, end: date) -> dict[str, dict[str, Any]]:
+        raw = self._call(self._garmin.connectapi, f"/hrv-service/hrv/daily/{start.isoformat()}/{end.isoformat()}")
+        rows = _as_dict(raw).get("hrvSummaries") or []
+        return {r["calendarDate"]: {"hrv_ms": r.get("lastNightAvg")} for r in rows if r.get("calendarDate")}
+
+    def _resting_hr_range(self, start: date, end: date) -> dict[str, dict[str, Any]]:
+        def fetch() -> Any:
+            # `display_name` n'est connu qu'après la connexion, d'où la lecture différée.
+            return self._garmin.connectapi(
+                f"/userstats-service/wellness/daily/{self._garmin.display_name}",
+                params={"fromDate": start.isoformat(), "untilDate": end.isoformat(), "metricId": 60},
+            )
+
+        metrics = _as_dict(_as_dict(_as_dict(self._call(fetch)).get("allMetrics")).get("metricsMap"))
+        rows = metrics.get("WELLNESS_RESTING_HEART_RATE") or []
+        return {r["calendarDate"]: {"resting_hr": r.get("value")} for r in rows if r.get("calendarDate")}
+
+    def _sleep_range(self, start: date, end: date) -> dict[str, dict[str, Any]]:
+        """Garmin refuse plus de 28 jours par appel (HTTP 400) : lecture par tranches."""
+        result: dict[str, dict[str, Any]] = {}
+        first = start
+        while first <= end:
+            last = min(first + timedelta(days=27), end)
+            raw = self._call(
+                self._garmin.connectapi, f"/sleep-service/stats/sleep/daily/{first.isoformat()}/{last.isoformat()}"
+            )
+            for row in _as_dict(raw).get("individualStats") or []:
+                values = _as_dict(row.get("values"))
+                seconds = values.get("totalSleepTimeInSeconds")
+                if row.get("calendarDate"):
+                    result[row["calendarDate"]] = {
+                        "sleep_minutes": int(seconds // 60) if _is_number(seconds) else None,
+                        "sleep_score": values.get("sleepScore"),
+                    }
+            first = last + timedelta(days=1)
+        return result
+
     # -- synchronisation complète -------------------------------------------
 
     def get_daily_snapshot(self, day: date) -> dict[str, Any]:
         """Vue quotidienne en un appel (tool `garmin_get_daily_snapshot`) : sommeil, Body
         Battery, FC repos, statut et charge d'entraînement, charge par filière, seuil
-        lactique, VO2max. Chaque bloc porte son propre `status` ("ok" | "no_data" |
+        lactique, VO2max, VFC, préparation à l'entraînement, Health Status, stress et
+        respiration. Chaque bloc porte son propre `status` ("ok" | "no_data" |
         "error" + `message`) : un endpoint en échec n'empêche pas les autres de répondre.
 
         Le payload training status n'est récupéré qu'une fois pour statut, charge et
         filières ; le résumé quotidien (Body Battery au réveil, dernière synchro) une fois
-        pour Body Battery et FC repos.
+        pour Body Battery, FC repos et stress.
         """
         iso = day.isoformat()
 
@@ -1071,7 +1351,7 @@ class GarminClient:
             try:
                 return fn()
             except Exception as exc:  # défensif : un bloc en erreur ne casse pas le snapshot
-                return {"status": "error", "message": str(exc)}
+                return {"status": "error", "message": str(exc), "error_type": classify_error(exc)}
 
         try:
             training_raw: tuple[dict[str, Any], str] | Exception = self._fetch_training_status_with_fallback(day)
@@ -1099,6 +1379,11 @@ class GarminClient:
                 "training_load_balance": block(from_training(self.get_training_load_balance)),
                 "lactate_threshold": block(self.get_lactate_threshold),
                 "vo2max": block(lambda: self.get_vo2max(day)),
+                "hrv": block(lambda: self.get_hrv(iso)),
+                "training_readiness": block(lambda: self.get_training_readiness(iso)),
+                "health_status": block(lambda: self.get_health_status(iso)),
+                "stress": block(lambda: self.get_stress(iso)),
+                "respiration": block(lambda: self.get_respiration(iso)),
             }
         finally:
             self._summary_override = {}
@@ -1130,6 +1415,142 @@ def _first_device_status(raw: Any) -> dict[str, Any]:
     if not status_data:
         return {}
     return next(iter(status_data.values()), {}) or {}
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _tidy(value: float) -> int | float:
+    """57.0 -> 57, 13.4 -> 13.4."""
+    rounded = round(value, 1)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def _positive_or_none(value: Any) -> int | float | None:
+    """Mesure physiologique : 0 et les codes négatifs de Garmin ne sont pas des mesures."""
+    return _tidy(value) if _is_number(value) and value > 0 else None
+
+
+def _non_negative_or_none(value: Any) -> int | None:
+    return int(value) if _is_number(value) and value >= 0 else None
+
+
+def _value_availability(value: Any) -> str:
+    if _is_number(value) and value > 0:
+        return "ok"
+    return "zero" if _is_number(value) and value == 0 else "empty"
+
+
+def _valid_points(points: Any, *, minimum: float) -> list:
+    """Points [horodatage ms, valeur] d'une série, sans les null ni les codes négatifs."""
+    return [
+        p
+        for p in points or []
+        if isinstance(p, (list, tuple)) and len(p) >= 2 and _is_number(p[1]) and p[1] >= minimum
+    ]
+
+
+# Mesures Health Status observées sur le compte réel : type Garmin -> (nom exposé, unité).
+# "HR" est la FC moyenne de la nuit (égale à `avgHeartRate` du sommeil), pas la FC de repos.
+_HEALTH_METRICS = {
+    "HRV": ("hrv", "ms"),
+    "HR": ("sleep_heart_rate", "bpm"),
+    "SPO2": ("spo2", "%"),
+    "RESPIRATION": ("respiration", "respirations/min"),
+    "SKIN_TEMP_C": ("skin_temp_deviation", "°C"),
+}
+
+
+def _health_metric(item: dict[str, Any], unit: str | None, *, signed: bool) -> dict[str, Any]:
+    raw = item.get("value")
+    # L'écart de température peut valoir 0 ou être négatif ; les autres mesures non.
+    value = (round(raw, 1) if _is_number(raw) else None) if signed else _positive_or_none(raw)
+    low, high = item.get("baselineLowerLimit"), item.get("baselineUpperLimit")
+    has_range = _is_number(low) and _is_number(high) and (low, high) != (0, 0)
+    position = None
+    if has_range and value is not None:
+        position = "below" if value < low else "above" if value > high else "within"
+    return {
+        "value": value,
+        "unit": unit,
+        "usual_low": low if has_range else None,
+        "usual_high": high if has_range else None,
+        "vs_usual_range": position,
+        "garmin_status": item.get("status"),
+        "garmin_percentage": item.get("percentage") if has_range else None,
+    }
+
+
+# Facteurs du score de préparation : nom exposé -> préfixe des champs Garmin.
+_READINESS_FACTORS = {
+    "sleep": "sleepScoreFactor",
+    "recovery_time": "recoveryTimeFactor",
+    "acute_load": "acwrFactor",
+    "hrv": "hrvFactor",
+    "sleep_history": "sleepHistoryFactor",
+    "stress_history": "stressHistoryFactor",
+}
+
+
+def _is_morning(timestamp_gmt: Any) -> bool:
+    iso = _garmin_timestamp_to_iso(timestamp_gmt)
+    return iso is not None and datetime.fromisoformat(iso).hour < 14
+
+
+def _readiness_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    def factor(prefix: str) -> dict[str, Any]:
+        feedback = entry.get(f"{prefix}Feedback")
+        # Facteur non évalué : Garmin renvoie 0 % avec le libellé "NONE", ce n'est pas un 0 réel.
+        known = feedback not in (None, "NONE")
+        return {
+            "percent": _to_int(entry.get(f"{prefix}Percent"), default=None) if known else None,
+            "feedback": feedback if known else None,
+        }
+
+    return {
+        "score": _to_int(entry.get("score"), default=None),
+        "level": entry.get("level"),
+        "calculated_at": _garmin_timestamp_to_iso(entry.get("timestamp")),
+        "context": entry.get("inputContext"),
+        "feedback": entry.get("feedbackShort"),
+        # En minutes, à l'heure du calcul : décroît d'environ 1 par minute écoulée entre deux
+        # recalculs du compte réel (23-24/12/2026).
+        "recovery_time_minutes": _non_negative_or_none(entry.get("recoveryTime")),
+        "sleep_score": _to_int(entry.get("sleepScore"), default=None),
+        "acute_load": _to_int(entry.get("acuteLoad"), default=None),
+        "factors": {name: factor(prefix) for name, prefix in _READINESS_FACTORS.items()},
+        # `hrvWeeklyAverage` n'est pas exposé : 511 sur le compte réel alors que la moyenne
+        # 7 jours n'existe pas encore (valeur sentinelle).
+        "device_id": entry.get("deviceId"),
+    }
+
+
+# Durées de stress du résumé quotidien : nom exposé -> préfixe des champs Garmin.
+_STRESS_DURATIONS = {
+    "rest_minutes": "restStress",
+    "low_minutes": "lowStress",
+    "medium_minutes": "mediumStress",
+    "high_minutes": "highStress",
+    "activity_minutes": "activityStress",
+    "uncategorized_minutes": "uncategorizedStress",
+}
+
+
+def _stress_durations(summary: dict[str, Any]) -> dict[str, int | None]:
+    def minutes(prefix: str) -> int | None:
+        seconds = summary.get(f"{prefix}Duration")
+        if _is_number(seconds):
+            return int(seconds // 60)
+        # Garmin laisse la durée à null quand le niveau n'a pas été atteint, avec un
+        # pourcentage à 0.0 : c'est un vrai zéro. Sans pourcentage, la donnée est absente.
+        return 0 if summary.get(f"{prefix}Percentage") == 0 and summary.get("totalStressDuration") else None
+
+    return {name: minutes(prefix) for name, prefix in _STRESS_DURATIONS.items()}
 
 
 def _to_int(value: Any, *, default: int | None) -> int | None:
