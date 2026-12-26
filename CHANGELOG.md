@@ -14,10 +14,10 @@ l'exception signalée au 17/10/2026 (matin) pour `garmin_get_training_status`.
   appareils du compte. Ne dit jamais « reçu » (`received: null`).
 
 ### Vérifié sur le compte réel (26/12/2026)
-- Parcours de 55 km créé en privé puis relu (54,97 km, altitudes présentes sur tous les points).
+- Parcours de 55 km créé en privé puis relu (54,97 km, altitudes recalculées par Garmin).
 - Envoi accepté par Garmin et présent dans la file d'attente de l'Edge 840, puis sorti de la file ;
   parcours vu sur l'appareil par l'utilisateur.
-- Non vérifié : suppression, `already_queued`.
+- `already_present`, `already_queued` et suppression (parcours de test créé puis supprimé).
 
 ## 2026-12-24 (soir) — MyWhoosh : suppression des séances non réalisées
 

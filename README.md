@@ -375,11 +375,13 @@ Particularités relevées sur un compte réel le 24/12/2026 (bracelet CIRQA + Fo
 - **Envoi vers l'appareil** : même endpoint que `push_workout_to_device`, avec les champs
   « parcours » relevés dans trois clients publics (`PatrykPodworski/garmin-cli`,
   `bpauli/gccli`, `harrybrwn/go-garmin`). Non documenté par Garmin.
-- **Validé sur le compte réel (26/12/2026)** : liste, création, relecture (altitudes gardées ;
-  Garmin rééchantillonne les points et recalcule le dénivelé), mise en file d'attente, puis
-  parcours vu sur l'Edge 840 par l'utilisateur. **Pas encore validé** : suppression, lien `url`, et
-  `already_queued` (forme complète d'un message en attente inconnue, `metaDataId` absent de la
-  racine).
+- **Validé sur le compte réel (26/12/2026)** : liste, création, relecture, suppression,
+  `already_present`, `already_queued`, mise en file d'attente, puis parcours vu sur l'Edge 840
+  par l'utilisateur. **Pas encore validé** : lien `url`.
+- **Garmin rééchantillonne les points et remplace les altitudes par les siennes** (100 → 110 m
+  envoyés, 82 → 95 m relus) : `elevations_m` ne sert qu'au dénivelé estimé avant création.
+- **`already_queued` ne protège que tant que le parcours est dans la file** : une fois sorti,
+  un nouvel envoi repart.
 - Création, suppression et envoi ne sont jamais rejoués automatiquement (risque de doublon).
 
 ### MyWhoosh — home trainer vers Garmin (écriture)

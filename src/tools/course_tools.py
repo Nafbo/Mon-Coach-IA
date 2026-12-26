@@ -126,9 +126,9 @@ def _mentions(value: Any, wanted: int) -> bool:
 
 
 def _is_queued(message: dict[str, Any], course_id: int, device_id: int) -> bool:
-    # La file relue n'a pas `metaDataId` à la racine, contrairement au message envoyé
-    # (constaté le 26/12/2026) et sa forme complète n'est pas connue : on cherche les deux
-    # identifiants où qu'ils soient.
+    # La file relue n'a pas la forme du message envoyé : `deviceId` est à la racine, mais
+    # `metaDataId` et `messageUrl` sont sous `metaData` (constaté le 26/12/2026). On cherche
+    # les deux identifiants où qu'ils soient, pour tolérer un autre changement de forme.
     return (
         message.get("messageType") == "courses"
         and _mentions(message, course_id)
@@ -182,7 +182,8 @@ def build_course_tools(client: GarminClient) -> dict[str, Callable[..., Any]]:
         Tracé, exactement l'un des deux :
         - `polyline` (à préférer, format compact) : polyline encodée Google.
           `polyline_precision` : 5 (défaut ; Google, Strava) ou 6 (OSRM, Valhalla).
-          `elevations_m` (optionnel) : altitudes en mètres, une par point de la polyline.
+          `elevations_m` (optionnel) : altitudes en mètres, une par point de la polyline. Ne
+          servent qu'au dénivelé estimé ici : Garmin les remplace par les siennes.
         - `gpx` : contenu texte d'un fichier GPX (trace, à défaut itinéraire). Seuls les points
           et altitudes sont transmis à Garmin, ni horodatages ni FC.
 

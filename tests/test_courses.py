@@ -456,7 +456,8 @@ async def test_send_course_already_queued_is_not_sent_again(tools: dict, client:
 @pytest.mark.parametrize(
     "message",
     [
-        {"messageType": "courses", "metadata": {"metaDataId": COURSE_ID, "deviceId": str(EDGE_ID)}},
+        # Forme réelle de la file, relevée le 26/12/2026.
+        {"messageType": "courses", "deviceId": EDGE_ID, "metaData": {"metaDataId": COURSE_ID, "fileType": "FIT"}},
         {"messageType": "courses", "messageUrl": f"course-service/course/fit/{COURSE_ID}/{EDGE_ID}?elevation=true"},
     ],
 )
