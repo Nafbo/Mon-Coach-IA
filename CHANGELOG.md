@@ -4,6 +4,20 @@ Toutes les évolutions sont **additives** : aucune clé de réponse existante n'
 retirée (vérifié par `tests/test_non_regression.py`, schémas figés le 17/10/2026), sauf
 l'exception signalée au 17/10/2026 (matin) pour `garmin_get_training_status`.
 
+## 2026-12-26 — Parcours vélo : création et envoi vers l'Edge 840
+
+### Ajouté (additif : aucun tool existant modifié, `garminconnect` inchangé)
+- `garmin_push_course` : GPX ou polyline encodée avec altitudes facultatives, `dry_run` par
+  défaut, relecture après création, anti-doublon (même nom, même distance à 1 % près).
+- `garmin_list_courses`, `garmin_delete_course` (un seul `course_id`, `dry_run` par défaut).
+- `garmin_send_course_to_device` : mise en file d'attente pour l'Edge 840, cherché dans les
+  appareils du compte. Ne dit jamais « reçu » (`received: null`).
+
+### Vérifié sur le compte réel (26/12/2026)
+- Parcours de 55 km créé en privé puis relu (54,97 km, altitudes présentes sur tous les points).
+- Envoi accepté par Garmin et présent dans la file d'attente de l'Edge 840, puis sorti de la file.
+- Non vérifié : réception sur l'Edge, suppression, `already_queued`.
+
 ## 2026-12-24 (soir) — MyWhoosh : suppression des séances non réalisées
 
 ### Ajouté (comportement par défaut et nettoyage du dimanche inchangés)

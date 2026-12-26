@@ -18,6 +18,7 @@ from src.auth import AccessLogMiddleware, SecretPathMiddleware, build_transport_
 from src.db import get_connection, init_db
 from src.garmin_client import GarminClient
 from src.mywhoosh_client import MyWhooshClient, load_device_id
+from src.tools.course_tools import build_course_tools
 from src.tools.garmin_tools import build_garmin_tools
 from src.tools.mywhoosh_tools import build_mywhoosh_tools
 from src.tools.operational_tools import build_operational_tools
@@ -71,6 +72,7 @@ def build_app(
 
     all_tools = {
         **build_garmin_tools(garmin_client, conn),
+        **build_course_tools(garmin_client),
         **build_operational_tools(conn),
         **build_mywhoosh_tools(garmin_client, mywhoosh_client),
     }

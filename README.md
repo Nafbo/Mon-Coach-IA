@@ -56,12 +56,14 @@ mcp-garmin-coach/
 │   ├── auth.py                   # segment secret dans l'URL, protection DNS-rebinding
 │   ├── garmin_client.py          # wrapper autour de garminconnect (login, cache session, parsing)
 │   ├── workout_builder.py        # construction de payloads de séances structurées (course/vélo/natation)
+│   ├── course_builder.py         # parcours : lecture GPX/polyline, distance, dénivelé, corps d'enregistrement
 │   ├── mywhoosh_client.py        # client MyWhoosh (API interne de l'app mobile : login, sorties, FIT)
 │   ├── fit_device.py             # lecture/patch de fichiers FIT sans dépendance (Edge 840, injection FC)
 │   ├── mywhoosh_workout.py       # séances home trainer au format JSON du Workout Builder MyWhoosh
 │   ├── db.py                     # connexion SQLite, création des tables au démarrage
 │   ├── tools/
 │   │   ├── garmin_tools.py       # tools garmin_*
+│   │   ├── course_tools.py       # tools garmin_*_course(s) : parcours et envoi vers l'Edge 840
 │   │   ├── mywhoosh_tools.py     # tools mywhoosh_* (import home trainer vers Garmin)
 │   │   └── operational_tools.py  # plan de semaine, séances, feedback
 │   └── models.py                 # modèles pydantic, utilitaires de fuseau horaire
@@ -269,6 +271,7 @@ c'est elle que le client MCP reçoit comme description du tool.
   limite les appels), `unknown` ; `invalid_input` pour un paramètre refusé avant tout appel.
   `garmin_health_check` expose directement `error: {type, message}` ou `null`.
   Les tools d'écriture gardent leurs statuts métier (`dry_run`, `already_scheduled`).
+  Parcours : aussi `not_found`, `not_ready` et `device_not_found`.
 - **Absence de donnée = `null`, jamais `0`.** Sommeil, Body Battery et FC de repos portent en
   plus `availability` : `ok`, `zero` (Garmin a renvoyé 0 : montre non portée, valeur non
   exploitable), `empty` (aucune donnée) — `error` dans `data_availability` en cas d'échec.
@@ -355,6 +358,29 @@ Particularités relevées sur un compte réel le 24/12/2026 (bracelet CIRQA + Fo
 | `garmin_push_workout` | Construit et programme une séance structurée (course/vélo/natation en piscine) sur la montre. Natation (`discipline: "nage"`) : longueur de bassin, nage, matériel, éducatifs, intensité, allure min/100m, repos fixe ou au bouton Lap. `dry_run=True` par défaut — ne fait jamais d'appel d'écriture réel sans `dry_run=False` explicite. Anti-doublon + retry à la programmation |
 | `garmin_list_workouts` | Liste les séances programmées sur le calendrier (créées via `garmin_push_workout`), avec `workout_id`/`name`/`date`/`discipline`. Filtres `start_date`/`end_date` optionnels (sans filtre : fenêtre J-30/J+60) |
 | `garmin_delete_workout` | Supprime un workout (nettoyage, ex. séance de test) — supprime le *template*, pas seulement son occurrence de calendrier (cf. "Écarts volontaires" ci-dessous) |
+
+### Garmin — parcours (écriture)
+
+| Tool | Rôle |
+|---|---|
+| `garmin_push_course` | Crée un parcours privé à partir d'une `polyline` encodée (compact, à préférer ; `elevations_m` facultatif, `polyline_precision` 5 ou 6) ou d'un `gpx` texte. `sport` : `road_biking` par défaut. `dry_run=True` par défaut : distance, dénivelé, points, départ et arrivée, sans aucun appel à Garmin. `dry_run=False` : crée, relit (`verified`), renvoie `course_id` et `url`. Même nom et même distance à 1 % près : `already_present` |
+| `garmin_list_courses` | Liste les parcours du compte : `course_id`, nom, sport, distance, dénivelé, confidentialité, lien |
+| `garmin_delete_course` | Supprime **définitivement** un seul parcours. `dry_run=True` par défaut : montre le parcours visé |
+| `garmin_send_course_to_device` | Met un parcours en file d'attente pour l'Edge 840, trouvé dans les appareils du compte (`device_id` s'il y en a plusieurs). `dry_run=True` par défaut. `queued` = mis en attente par Garmin ; `received` vaut toujours `null`, la réception n'est pas vérifiable |
+
+- **Sans mise à jour de `garminconnect`** : les méthodes parcours n'y existent que depuis la
+  0.3.19 (Python 3.12 minimum). `GarminClient` appelle directement les mêmes endpoints.
+- **Création en deux requêtes** : `/course-service/course/import` analyse le GPX sans rien
+  enregistrer, `/course-service/course` enregistre. Garmin refuse les champs à `null`.
+- **Envoi vers l'appareil** : même endpoint que `push_workout_to_device`, avec les champs
+  « parcours » relevés dans trois clients publics (`PatrykPodworski/garmin-cli`,
+  `bpauli/gccli`, `harrybrwn/go-garmin`). Non documenté par Garmin.
+- **Validé sur le compte réel (26/12/2026)** : liste, création, relecture (altitudes gardées ;
+  Garmin rééchantillonne les points et recalcule le dénivelé), mise en file d'attente pour
+  l'Edge 840. **Pas encore validé** : réception sur l'Edge, suppression, lien `url`, et
+  `already_queued` (forme complète d'un message en attente inconnue, `metaDataId` absent de la
+  racine).
+- Création, suppression et envoi ne sont jamais rejoués automatiquement (risque de doublon).
 
 ### MyWhoosh — home trainer vers Garmin (écriture)
 

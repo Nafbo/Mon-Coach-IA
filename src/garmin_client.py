@@ -15,6 +15,7 @@ import math
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, TypeVar
+from urllib.parse import quote
 
 from garminconnect import (
     Garmin,
@@ -28,6 +29,9 @@ from src.models import PARIS_TZ
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+_COURSE_URL = "/course-service/course"
+_DEVICE_MESSAGE_URL = "/device-service/devicemessage/messages"
 
 # Table de correspondance des types d'activité Garmin -> vocabulaire du système.
 # Les types Garmin non listés ici sont retournés tels quels (cf. spec section 7.7).
@@ -890,6 +894,96 @@ class GarminClient:
         `workoutId` des entrées de calendrier), jamais du champ `id` d'une entrée de calendrier
         (c'est l'id de l'occurrence, un nombre différent) — confirmé sur un vrai compte."""
         return self._call(self._garmin.delete_workout, workout_id)
+
+    # -- parcours (courses) -------------------------------------------------
+    # Absents de garminconnect avant 0.3.19 (qui exige Python 3.12) : mêmes endpoints que ses
+    # `import_course` / `create_course` / `get_courses` / `delete_course`, appelés directement
+    # pour fonctionner avec toutes les versions autorisées par pyproject.toml.
+    # Les écritures passent `_retry=False` : rejouer une création ou un envoi dont la réponse
+    # s'est perdue ferait un doublon.
+
+    def get_courses(self) -> list[dict[str, Any]]:
+        """Parcours enregistrés dans Garmin Connect (réponse brute)."""
+
+        def fetch() -> Any:
+            # Lu après la connexion : c'est elle qui renseigne display_name.
+            owner = self._garmin.display_name
+            if not owner:
+                raise GarminUnavailableError("profil Garmin non chargé, parcours illisibles", error_type="unknown")
+            return self._garmin.connectapi(f"{_COURSE_URL}/owner/{quote(str(owner), safe='')}")
+
+        raw = self._call(fetch)
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            # Jamais une liste vide : elle ferait croire qu'il n'y a pas de doublon.
+            raise GarminUnavailableError("liste de parcours de forme inattendue", error_type="unknown")
+        return [c for c in raw if isinstance(c, dict)]
+
+    def get_course(self, course_id: int) -> dict[str, Any]:
+        raw = self._call(self._garmin.connectapi, f"{_COURSE_URL}/{int(course_id)}")
+        return raw if isinstance(raw, dict) else {}
+
+    def get_activity_type_ids(self) -> dict[str, int]:
+        """`typeKey` -> `typeId` des types d'activité Garmin."""
+        raw = self._call(self._garmin.get_activity_types)
+        return {
+            t["typeKey"]: t["typeId"]
+            for t in (raw if isinstance(raw, list) else [])
+            if isinstance(t, dict) and t.get("typeKey") and t.get("typeId") is not None
+        }
+
+    def import_course_gpx(self, gpx: bytes) -> Any:
+        """Fait analyser un GPX par Garmin. N'enregistre rien : le résultat (sans courseId) sert
+        à construire le corps de `create_course`."""
+        files = {"file": ("parcours.gpx", gpx, "application/gpx+xml")}
+        return self._call(
+            self._garmin.client.post, "connectapi", f"{_COURSE_URL}/import", files=files, api=True, timeout=60
+        )
+
+    def create_course(self, body: dict[str, Any]) -> Any:
+        return self._call(
+            self._garmin.client.post, "connectapi", _COURSE_URL, json=body, api=True, timeout=30, _retry=False
+        )
+
+    def delete_course(self, course_id: int) -> Any:
+        """Supprime définitivement un parcours."""
+        return self._call(
+            self._garmin.client.delete, "connectapi", f"{_COURSE_URL}/{int(course_id)}", _retry=False
+        )
+
+    def get_devices(self) -> list[dict[str, Any]]:
+        """Appareils enregistrés sur le compte (réponse brute)."""
+        raw = self._call(self._garmin.get_devices)
+        return [d for d in raw if isinstance(d, dict)] if isinstance(raw, list) else []
+
+    def get_device_messages(self) -> list[dict[str, Any]]:
+        """File des messages en attente de synchro vers les appareils."""
+        raw = self._call(self._garmin.connectapi, _DEVICE_MESSAGE_URL)
+        messages = raw.get("messages") if isinstance(raw, dict) else raw
+        if not isinstance(messages, list):
+            raise GarminUnavailableError("file d'attente de forme inattendue", error_type="unknown")
+        return [m for m in messages if isinstance(m, dict)]
+
+    def send_course_to_device(self, course_id: int, course_name: str, device_id: int) -> Any:
+        """Met un parcours en file d'attente pour un appareil (« Envoyer vers l'appareil »).
+
+        Même endpoint que `push_workout_to_device` de garminconnect, avec les champs « parcours »
+        relevés à l'identique dans trois clients publics (PatrykPodworski/garmin-cli,
+        bpauli/gccli, harrybrwn/go-garmin). Non documenté par Garmin."""
+        message = {
+            "deviceId": int(device_id),
+            "messageUrl": f"course-service/course/fit/{int(course_id)}/{int(device_id)}?elevation=true",
+            "messageType": "courses",
+            "messageName": course_name,
+            "groupName": None,
+            "priority": 0,
+            "fileType": "FIT",
+            "metaDataId": int(course_id),
+        }
+        return self._call(
+            self._garmin.client.post, "connectapi", _DEVICE_MESSAGE_URL, json=[message], api=True, _retry=False
+        )
 
     def get_intensity_minutes(self, week_start: date) -> dict[str, Any]:
         week_end = week_start + timedelta(days=6)
