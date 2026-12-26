@@ -376,8 +376,8 @@ Particularités relevées sur un compte réel le 24/12/2026 (bracelet CIRQA + Fo
   « parcours » relevés dans trois clients publics (`PatrykPodworski/garmin-cli`,
   `bpauli/gccli`, `harrybrwn/go-garmin`). Non documenté par Garmin.
 - **Validé sur le compte réel (26/12/2026)** : liste, création, relecture (altitudes gardées ;
-  Garmin rééchantillonne les points et recalcule le dénivelé), mise en file d'attente pour
-  l'Edge 840. **Pas encore validé** : réception sur l'Edge, suppression, lien `url`, et
+  Garmin rééchantillonne les points et recalcule le dénivelé), mise en file d'attente, puis
+  parcours vu sur l'Edge 840 par l'utilisateur. **Pas encore validé** : suppression, lien `url`, et
   `already_queued` (forme complète d'un message en attente inconnue, `metaDataId` absent de la
   racine).
 - Création, suppression et envoi ne sont jamais rejoués automatiquement (risque de doublon).
